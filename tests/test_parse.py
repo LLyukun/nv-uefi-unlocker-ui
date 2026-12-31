@@ -34,7 +34,11 @@ spec = importlib.util.spec_from_file_location("nvut", app_path)
 nvut = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nvut)
 
-txt = open(os.path.join(os.path.dirname(here), "ssdiag_elevated.txt"), encoding="utf-8").read()
+sample = os.path.join(os.path.dirname(here), "ssdiag_elevated.txt")
+if not os.path.isfile(sample):
+    print("skip: ssdiag_elevated.txt not present in repo (real-device sample); run test_families.py instead")
+    raise SystemExit(0)
+txt = open(sample, encoding="utf-8").read()
 d = nvut.parse_ssdiag(txt)
 for k in ["gpu_name","gpu_id","dev","die","gpc_n","tpc_n","full_tpc","active_tpc","active_sm","full_sm","off","def","rec",
           "off_pos","verdict_raw","verdict_state","unlocked","ss0","ss1","feat_plm","plm_open","plm_total","plm_unread","plm_closed",
