@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.3.0"
+APP_VER = "1.3.1"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -521,7 +521,7 @@ def _unlock_steps(turing):
     else:
         reg = "  ② 显卡注册表关闭 RTD3 与快速启动（30/40 系无需强制 GSP，驱动模式保持原样）；\n"
     return ("点击“开始开核”将执行：\n"
-            "  ① 在空闲磁盘空间新建 2.5 GB FAT32 分区 NVUEFI，写入由本机驱动固件生成的解锁器（含 GTX 16 / RTX 20 / 30 / 40 全家族载荷，同一分区可通用）；\n"
+            "  ① 在空闲磁盘空间新建 512 MB FAT32 分区 NVUEFI，写入由本机驱动固件生成的解锁器（含 GTX 16 / RTX 20 / 30 / 40 全家族载荷，同一分区可通用）；\n"
             + reg +
             "  ③ 添加固件启动项 NVUEFI-Unlocker 并置顶 —— 以后每次开机自动解锁（5 秒倒计时，按任意键可跳过）。\n"
             "完成后需要重启电脑一次。")
@@ -851,7 +851,7 @@ def smi_snapshot():
 # ------------------------------------------------------------ powershell ----
 
 PS_PARTITION = r"""
-param([int]$SizeMB = 2560)
+param([int]$SizeMB = 512)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 function Emit([string]$k, [string]$v) { Write-Output ($k + '=' + $v) }
@@ -867,19 +867,28 @@ try {
     exit 0
   }
   $need = [int64]$SizeMB * 1MB
-  $cands = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object {
-      $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' -and $_.DriveLetter -and
-      $_.SizeRemaining -gt ($need + 2GB) -and $_.Size -gt ($need + 1GB) } | Sort-Object SizeRemaining -Descending)
+  $pad = [int64]256 * 1MB
+  $all = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter })
+  $cands = @($all | Where-Object {
+      $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' -and
+      $_.SizeRemaining -gt ($need + $pad) -and $_.Size -gt ($need + $pad) } | Sort-Object SizeRemaining -Descending)
   $errs = @()
+  if (-not $cands) {
+    foreach ($v in $all) {
+      $errs += ("{0}: {1}/{2} free={3:N2}GB size={4:N1}GB" -f $v.DriveLetter, $v.FileSystem, $v.DriveType, ($v.SizeRemaining / 1GB), ($v.Size / 1GB))
+    }
+    if (-not $errs) { $errs += 'no volumes with drive letters' }
+  }
   foreach ($c in $cands) {
     $dl = [string]$c.DriveLetter
     $didShrink = $false
+    $np = $null
     try {
       $p = Get-Partition -DriveLetter $dl -ErrorAction Stop | Where-Object { $_.Type -eq 'Basic' } | Select-Object -First 1
       if (-not $p) { $errs += ($dl + ': no basic partition'); continue }
       $sup = Get-PartitionSupportedSize -DriveLetter $dl -ErrorAction Stop
-      $newSize = $p.Size - $need
-      if ($newSize -lt $sup.SizeMin) { $errs += ($dl + ': shrink below minimum'); continue }
+      $newSize = [int64]([math]::Floor(($p.Size - $need) / 1MB) * 1MB)
+      if ($newSize -lt $sup.SizeMin) { $errs += ($dl + ': shrink below minimum (shrinkable=' + [math]::Round(($p.Size - $sup.SizeMin) / 1GB, 2) + 'GB)'); continue }
       $letter = $null
       foreach ($L in @('X','Y','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F')) { if (-not (Get-Volume -DriveLetter $L -ErrorAction SilentlyContinue)) { $letter = $L; break } }
       if (-not $letter) { throw 'no free drive letter' }
@@ -897,6 +906,9 @@ try {
       exit 0
     } catch {
       $errs += ($dl + ': ' + $_.Exception.Message)
+      if ($np) {
+        try { Remove-Partition -DiskNumber $np.DiskNumber -PartitionNumber $np.PartitionNumber -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+      }
       if ($didShrink) {
         try { $mx = (Get-PartitionSupportedSize -DriveLetter $dl).SizeMax; Resize-Partition -DriveLetter $dl -Size $mx -ErrorAction SilentlyContinue } catch {}
       }
@@ -1154,19 +1166,24 @@ class DeployWorker(QThread):
             raise RuntimeError("缺少显卡设备 ID，请先完成“检查核心”。")
 
         # ---- 1. partition
-        self.log("▶ [1/5] 准备 NVUEFI 启动分区（2.5 GB FAT32）...")
-        rc, out, err = run_ps_text(PS_PARTITION, ["-SizeMB", "2560"], timeout=300)
+        self.log("▶ [1/5] 准备 NVUEFI 启动分区（512 MB FAT32）...")
+        rc, out, err = run_ps_text(PS_PARTITION, ["-SizeMB", "512"], timeout=300)
         kv = parse_kv(out)
         res = kv.get("RESULT", "")
         if res == "REUSE":
             self.log(f"    已存在 NVUEFI 分区（{kv.get('LETTER')}:，磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），直接复用。")
             stick_created = False
         elif res == "CREATED":
-            self.log(f"    已新建分区 {kv.get('LETTER')}:（磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），从 {kv.get('SRC_LETTER')}: 尾部压缩 2.5 GB。")
+            self.log(f"    已新建分区 {kv.get('LETTER')}:（磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），从 {kv.get('SRC_LETTER')}: 尾部压缩 512 MB。")
             stick_created = True
         else:
             detail = kv.get("DETAIL") or (out + err).strip()[-400:]
-            raise RuntimeError(f"创建 NVUEFI 分区失败（{res or '未知错误'}）：{detail}\n请确认至少有一个 NTFS 固定磁盘分区剩余空间 ≥ 6 GB 且可压缩。")
+            raise RuntimeError(
+                f"创建 NVUEFI 分区失败（{res or '未知错误'}）：{detail}\n"
+                "分区只需 512 MB（解锁载荷约 70 MB）。请确认至少有一个 NTFS 固定磁盘分区剩余空间 ≥ 1 GB 且可压缩：\n"
+                "· 清理磁盘空间（回收站、临时文件、休眠文件 powercfg /h off、缩小虚拟内存）后重试；\n"
+                "· 若磁盘有多个分区，可把其它 NTFS 分区腾出 ≥ 1 GB 空闲空间；\n"
+                "· 或在“磁盘管理”中对 C: 执行“压缩卷”确认可压缩空间后重试。")
         letter = kv.get("LETTER", "").strip().rstrip(":") + ":"
         dst = Path(letter + "\\")
         if not dst.is_dir():
@@ -1441,7 +1458,7 @@ class RevertWorker(QThread):
                 else:
                     self.log(f"    删除分区未完成：{kv.get('DETAIL') or kv.get('RESULT') or (out + err)[-300:]}")
         else:
-            self.log("▶ [4/4] 保留 NVUEFI 分区（2.5 GB FAT32，可选下次开核直接复用）。")
+            self.log("▶ [4/4] 保留 NVUEFI 分区（512 MB FAT32，可选下次开核直接复用）。")
 
         if STATE_FILE.is_file():
             try:
@@ -2401,7 +2418,7 @@ class MainWindow(QMainWindow):
                     extra += (f"\n说明：{fam.get('series')} 系默认固件路线只解锁 SS / Quadro 特性，"
                               f"不回收 TPC 核心（矩阵中 {cuts} 处关闭/重构位保持原样）")
             info = ("将执行以下更改：\n"
-                    "① 压缩一个空闲磁盘分区 2.5 GB，新建 FAT32 分区 NVUEFI，写入全家族解锁器\n"
+                    "① 压缩一个空闲磁盘分区 512 MB，新建 FAT32 分区 NVUEFI，写入全家族解锁器\n"
                     + regline +
                     "③ 添加固件启动项 NVUEFI-Unlocker 并置顶（以后每次开机 5 秒倒计时自动解锁）\n"
                     + extra +
@@ -2417,6 +2434,25 @@ class MainWindow(QMainWindow):
         if not is_admin():
             QMessageBox.critical(self, "权限不足", "请右键本程序 → 以管理员身份运行。")
             return
+        sb_on = (d.get("secure_boot") or "").strip().upper() in ("ON", "TRUE", "1", "ENABLED")
+        if sb_on:
+            wbox = QMessageBox(self)
+            wbox.setWindowTitle("安全启动已开启")
+            wbox.setIcon(QMessageBox.Warning)
+            wbox.setText("检测到安全启动（Secure Boot）已开启")
+            wbox.setInformativeText(
+                "解锁器是未签名 EFI 程序：安全启动开启时，固件会拒绝加载它，重启后不会自动解锁。\n\n"
+                "建议先重启进入 BIOS/UEFI 设置关闭 Secure Boot（常见路径：Security → Secure Boot → Disabled，"
+                "部分机型在 Boot 页），保存后再运行本工具。\n\n"
+                "如果现在继续部署，文件与启动项仍会写入，但必须关闭 Secure Boot 后重启才会生效。")
+            btn_go = wbox.addButton("仍要部署（稍后自行关闭 Secure Boot）", QMessageBox.DestructiveRole)
+            btn_cancel = wbox.addButton("取消，先去关闭安全启动", QMessageBox.RejectRole)
+            wbox.setDefaultButton(btn_cancel)
+            wbox.exec()
+            if wbox.clickedButton() is not btn_go:
+                self.logline("已取消：安全启动处于开启状态，请先在 BIOS 关闭 Secure Boot 再开核。")
+                return
+            self.logline("⚠ 安全启动仍开启：继续部署，但必须关闭 Secure Boot 后重启才会生效。")
         self._set_busy(True, "========== 重新部署 ==========" if redeploy else "========== 开始开核 ==========", kind="deploy")
         self._pill("idle", "● 正在重新部署…" if redeploy else "● 正在开核…")
         self.concl_title.setText("正在重新部署，请勿关闭程序或断电…" if redeploy else "正在开核，请勿关闭程序或断电…")
@@ -2451,6 +2487,9 @@ class MainWindow(QMainWindow):
                       "进入 Windows 后再次打开本程序，即可看到每个核心的启用状态。")
         else:
             expect = "进入 Windows 后再次打开本程序，即可看到每个核心的启用状态。"
+        if ((self.d or {}).get("secure_boot") or "").strip().upper() in ("ON", "TRUE", "1", "ENABLED"):
+            expect = ("⚠ 检测到安全启动（Secure Boot）仍处于开启状态：请先重启进入 BIOS 关闭 Secure Boot 后再重启，"
+                      "否则固件会拒绝加载解锁器，无法自动解锁。\n" + expect)
         self.concl_body.setText(
             "所有文件与启动项已写入。现在需要【重启】（不要用关机再开机，也别按睡眠）。\n"
             "重启时屏幕会短暂显示解锁器的版本画面并倒计时 5 秒（按任意键可中止），随后自动进入 Windows。\n"
@@ -2462,7 +2501,10 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("部署完成")
         box.setIcon(QMessageBox.Information)
         box.setText("开核部署完成，需要重启电脑才能生效。")
-        box.setInformativeText("现在立即重启吗？\n\n重启时请勿按键（让 5 秒倒计时自动开始）；如果卡在版本画面，长按电源键关机，再开机按 F8 选择 Windows Boot Manager 即可正常进入，并可用本软件的“还原”功能回退。")
+        sb_note = ("\n\n⚠ 注意：检测到安全启动仍开启——请先重启进入 BIOS 关闭 Secure Boot，再让解锁器运行，"
+                   "否则固件会拒绝加载未签名的解锁器。"
+                   if ((self.d or {}).get("secure_boot") or "").strip().upper() in ("ON", "TRUE", "1", "ENABLED") else "")
+        box.setInformativeText("现在立即重启吗？\n\n重启时请勿按键（让 5 秒倒计时自动开始）；如果卡在版本画面，长按电源键关机，再开机按 F8 选择 Windows Boot Manager 即可正常进入，并可用本软件的“还原”功能回退。" + sb_note)
         btn_now = box.addButton("立即重启", QMessageBox.AcceptRole)
         btn_later = box.addButton("稍后手动重启", QMessageBox.RejectRole)
         box.setDefaultButton(btn_later)

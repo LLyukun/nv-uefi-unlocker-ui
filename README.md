@@ -2,7 +2,7 @@
 
 > **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.3.0-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.3.1-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -54,7 +54,7 @@
 | 一键查核 | 启动后自动只读诊断（约 30~90 秒），不写任何寄存器；随时可「重新检查」 |
 | 核心矩阵 | 按芯片布局显示 3~12 个 GPC、每 GPC 4~6 TPC（AD103 为 6/6/6/4/6/6/6 混合宽度），逐格显示 ON / OFF / REC / DEF / 整组 GPC 关闭，以及每行激活数 |
 | 性能定位 | 顶部横幅：约等于哪张卡、百分比、满血度、开核收益；随当前激活核心数动态变化，按架构分别换算 |
-| 免 U 盘开核 | 自动建 2.5 GB FAT32 `NVUEFI` 分区 + `make-usbroot.ps1 -Family all` 生成全家族载荷 + 按家族改注册表 + 固件启动项 |
+| 免 U 盘开核 | 自动建 512 MB FAT32 `NVUEFI` 分区 + `make-usbroot.ps1 -Family all` 生成全家族载荷 + 按家族改注册表 + 固件启动项 |
 | 开机自动 | `NVUEFI-Unlocker` 启动项置顶于 `fwbootmgr`，5 秒倒计时自动执行后链回 Windows Boot Manager |
 | 重新部署 | 已满血 / 已解锁时可「重新部署（修复启动项）」，不改当前运行状态，重启后新部署生效 |
 | 一键还原 | 删除启动项、恢复注册表（按 `state.json` 备份的原值）、清理文件；可选删除分区并回收空间 |
@@ -65,7 +65,7 @@
 
 传统 nv-uefi-unlocker 需要 U 盘制作可引导的 EFI 目录，每次开机按快捷键从 U 盘启动。本工具把整套流程搬到了本机硬盘，**完全不需要 U 盘**：
 
-1. **自动建分区**：程序内嵌 PowerShell 脚本，自动找一个空闲空间 ≥ 6 GB 的 NTFS 固定分区，从尾部压缩出 **2.5 GB FAT32 分区**，卷标 `NVUEFI`（如果已有可复用的 `NVUEFI` 分区则直接复用，不重复压缩）。
+1. **自动建分区**：程序内嵌 PowerShell 脚本，自动找一个空闲空间 ≥ 1 GB 的 NTFS 固定分区，从尾部压缩出 **512 MB FAT32 分区**（载荷仅约 70 MB），卷标 `NVUEFI`（如果已有可复用的 `NVUEFI` 分区则直接复用，不重复压缩）。
 2. **生成并写入全家族载荷**：调用上游 `make-usbroot.ps1 -Family all -NoInstallPrompt -AutoRun 5 -ChainTarget windows`，一次生成 GTX 16 / RTX 20 / 30 / 40 四代资产（约 32 个文件、70 MB，含 `booter_load_*`、`fwimage_*`、`gsp_boot_*`、`v67-*-four-plm.bin`、`scrubber_ad10x.bin`、`sec2_bl_tu11x.bin` 等）。同一块 `NVUEFI` 分区可在任意一代显卡上使用，loader 会按当前显卡家族自动挑选资产。
 3. **按家族微调 `tx.ini` 与注册表**：
    - **GTX 16 / RTX 20（Turing）**：`tx.ini` 追加 `tpc_unlock = all-off`（存在整组关闭的 GPC 行时再追加 `gpc_unlock = all-off`）；注册表写入 `EnableGpuFirmware=1`（GSP）、`EnableRuntimePowerManagement=0`（关闭 RTD3，防止掉锁/睡眠蓝屏）、`HiberbootEnabled=0`（关闭快速启动）。
@@ -82,7 +82,7 @@
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.3.0-win64.zip`（约 40 MB，已包含编译好的 `NvUnlockTool.exe` 与上游 `nv-uefi-unlocker` 全部文件，**开箱即用、无需 U 盘**）。
+2. 下载 `NvUnlockTool-v1.3.1-win64.zip`（约 40 MB，已包含编译好的 `NvUnlockTool.exe` 与上游 `nv-uefi-unlocker` 全部文件，**开箱即用、无需 U 盘**）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -117,8 +117,8 @@
 | 系统 | Windows 10 / 11 x64，**UEFI 启动 + GPT 磁盘**（Legacy/BIOS + MBR 不支持） |
 | 显卡 | **GTX 16 系**（TU116/TU117）、**RTX 20 系**（TU102/TU104/TU106）、**RTX 30 系**（GA102/GA103/GA104/GA106/GA107）、**RTX 40 系**（AD102/AD103/AD104/AD106/AD107）；其他芯片提示「不在支持范围」且不做任何写入 |
 | 驱动 | NVIDIA 官方驱动已正常安装（GTX 16 / RTX 20 需 GSP 模式，程序会写入 `EnableGpuFirmware=1`；RTX 30 / 40 保持驱动默认） |
-| BIOS | **Secure Boot 建议关闭**（加载解锁器需要）；关闭 Windows 快速启动（程序也会处理 `HiberbootEnabled=0`） |
-| 磁盘 | 至少有一个 NTFS 固定分区剩余空间 ≥ 6 GB（会压缩出 2.5 GB 的 FAT32 `NVUEFI` 分区） |
+| BIOS | **Secure Boot 必须关闭**（加载未签名解锁器需要；程序在开启时会弹窗拦截并引导去 BIOS 关闭）；关闭 Windows 快速启动（程序也会处理 `HiberbootEnabled=0`） |
+| 磁盘 | 至少有一个 NTFS 固定分区剩余空间 ≥ 1 GB 且可压缩（会压缩出 512 MB 的 FAT32 `NVUEFI` 分区） |
 | 权限 | 必须以**管理员身份**运行（exe 已内嵌 `requireAdministrator` manifest，自动弹 UAC） |
 | 安全软件 | 查核/开核前请**临时退出**腾讯电脑管家、360、ACE 反作弊、`QQPCRTP` 等内核拦截类软件，否则 `ssdiag` 的临时驱动会被拦截并报「驱动加载失败」 |
 
@@ -152,7 +152,9 @@
 <details>
 <summary><b>5. 压缩分区会丢数据吗？</b></summary>
 
-程序只对 NTFS 分区尾部未使用的空间做压缩来新建 `NVUEFI`，不会格式化你的数据分区；`state.json` 会记录分区编号，还原时可选删除该分区并扩展回原分区。仍建议重要数据提前备份，并保证分区至少有 6 GB 空闲空间。
+程序只对 NTFS 分区尾部未使用的空间做压缩来新建 `NVUEFI`，不会格式化你的数据分区；`state.json` 会记录分区编号，还原时可选删除该分区并扩展回原分区。仍建议重要数据提前备份，并保证分区至少有 1 GB 空闲空间。
+
+若提示 `创建 NVUEFI 分区失败（NOSPACE）`，报错里会列出各盘 `free=…GB`：把任意一个 NTFS 分区腾出 ≥ 1 GB 即可（清空回收站、临时文件、`powercfg /h off` 关闭休眠释放 `hiberfil.sys`）。工具只需要 512 MB 分区，不再像 v1.3.0 那样要求 6 GB。
 </details>
 
 <details>
@@ -265,6 +267,10 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.3.1**
+  - **修复小磁盘 `NOSPACE`**：`NVUEFI` 分区从 2.5 GB 缩小为 512 MB（载荷仅约 70 MB），所需空闲空间从 ≥ 6 GB 降到 ≥ 1 GB；创建失败时在报错中列出各分区实际剩余空间，并在失败回滚时清理半成品分区、把空间扩回原分区。
+  - **安全启动防护**：检测到 Secure Boot 开启时弹窗警告并默认引导去 BIOS 关闭（可显式选择「仍要部署」），部署完成卡片与重启确认弹窗再次提醒。
+  - 补充 `NOSPACE`、Secure Boot、RTX 2050（Ampere GA107）等说明与常见问题。
 - **v1.3.0**
   - 新增 **GTX 16 系（TU116/TU117）、RTX 30 系（GA102/103/104/106/107）、RTX 40 系（AD102/103/104/106/107）** 支持，共 15 个 die。
   - 家族自动识别与差异处理：Turing 写 `tpc_unlock = all-off` 与 GSP 前置，整组关闭 GPC 行追加 `gpc_unlock = all-off`，GTX 16 使用 `v67-tu11x-four-plm.bin`；RTX 30 / 40 仅解锁 SS / Quadro 特性，不强制 GSP、不写 `tpc_unlock`。
