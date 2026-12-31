@@ -36,7 +36,9 @@ spec.loader.exec_module(nvut)
 
 sample = os.path.join(os.path.dirname(here), "ssdiag_elevated.txt")
 if not os.path.isfile(sample):
-    print("skip: ssdiag_elevated.txt not present in repo (real-device sample); run test_families.py instead")
+    sample = os.path.join(os.getcwd(), "ssdiag_elevated.txt")
+if not os.path.isfile(sample):
+    print("skip: ssdiag_elevated.txt not present in this checkout; run test_families.py instead")
     raise SystemExit(0)
 txt = open(sample, encoding="utf-8").read()
 d = nvut.parse_ssdiag(txt)

@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.3.1"
+APP_VER = "1.3.2"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -855,43 +855,79 @@ param([int]$SizeMB = 512)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 function Emit([string]$k, [string]$v) { Write-Output ($k + '=' + $v) }
+function Get-FixedVols {
+  $out = @()
+  try {
+    foreach ($d in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
+      $out += [pscustomobject]@{
+        Letter = ([string]$d.DeviceID).TrimEnd(':'); FileSystem = [string]$d.FileSystem
+        Free = [int64]$d.FreeSpace; Size = [int64]$d.Size; Label = [string]$d.VolumeName }
+    }
+  } catch {}
+  if (-not $out) {
+    try {
+      foreach ($d in @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
+        $out += [pscustomobject]@{
+          Letter = ([string]$d.DeviceID).TrimEnd(':'); FileSystem = [string]$d.FileSystem
+          Free = [int64]$d.FreeSpace; Size = [int64]$d.Size; Label = [string]$d.VolumeName }
+      }
+    } catch {}
+  }
+  return $out
+}
+function Get-FreeLetter {
+  $used = @{}
+  try { foreach ($d in @(Get-CimInstance Win32_LogicalDisk -ErrorAction SilentlyContinue)) { $used[([string]$d.DeviceID).TrimEnd(':')] = $true } } catch {}
+  foreach ($L in @('X','Y','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F')) { if (-not $used.ContainsKey($L)) { return $L } }
+  return $null
+}
+function Resolve-PartIds([string]$dl) {
+  try {
+    $p = Get-Partition -DriveLetter $dl -ErrorAction Stop | Select-Object -First 1
+    if ($p) { return @{ Disk = [string]$p.DiskNumber; Part = [string]$p.PartitionNumber } }
+  } catch {}
+  try {
+    $ld = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $dl + ":'") -ErrorAction Stop
+    $part = Get-CimAssociatedInstance -InputObject $ld -ResultClassName Win32_DiskPartition -ErrorAction Stop | Select-Object -First 1
+    if ($part) { return @{ Disk = [string]$part.DiskIndex; Part = [string]($part.Index + 1) } }
+  } catch {}
+  return $null
+}
 try {
+  $vols = @(Get-FixedVols)
   # 1) reuse existing NVUEFI partition
-  $vol = Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.FileSystemLabel -eq 'NVUEFI' -and $_.FileSystem -eq 'FAT32' -and $_.DriveLetter } | Select-Object -First 1
-  if ($vol) {
-    $part = Get-Partition -DriveLetter $vol.DriveLetter -ErrorAction SilentlyContinue | Select-Object -First 1
+  $nv = $vols | Where-Object { $_.Label -eq 'NVUEFI' -and $_.FileSystem -eq 'FAT32' } | Select-Object -First 1
+  if ($nv) {
+    $ids = Resolve-PartIds $nv.Letter
     Emit 'RESULT' 'REUSE'
-    Emit 'LETTER' ([string]$vol.DriveLetter)
-    Emit 'DISKN' ([string]$part.DiskNumber)
-    Emit 'PARTN' ([string]$part.PartitionNumber)
+    Emit 'LETTER' $nv.Letter
+    if ($ids) { Emit 'DISKN' $ids.Disk; Emit 'PARTN' $ids.Part }
     exit 0
   }
   $need = [int64]$SizeMB * 1MB
   $pad = [int64]256 * 1MB
-  $all = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter })
-  $cands = @($all | Where-Object {
-      $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' -and
-      $_.SizeRemaining -gt ($need + $pad) -and $_.Size -gt ($need + $pad) } | Sort-Object SizeRemaining -Descending)
+  $cands = @($vols | Where-Object { $_.FileSystem -eq 'NTFS' -and $_.Free -gt ($need + $pad) -and $_.Size -gt ($need + $pad) } | Sort-Object Free -Descending)
   $errs = @()
   if (-not $cands) {
-    foreach ($v in $all) {
-      $errs += ("{0}: {1}/{2} free={3:N2}GB size={4:N1}GB" -f $v.DriveLetter, $v.FileSystem, $v.DriveType, ($v.SizeRemaining / 1GB), ($v.Size / 1GB))
+    if ($vols.Count -eq 0) { $errs += 'volume enumeration failed (CIM/WMI returned no fixed drives)' }
+    foreach ($v in $vols) {
+      $errs += ("{0}: {1} free={2:N2}GB size={3:N1}GB" -f $v.Letter, $v.FileSystem, ($v.Free / 1GB), ($v.Size / 1GB))
     }
-    if (-not $errs) { $errs += 'no volumes with drive letters' }
   }
   foreach ($c in $cands) {
-    $dl = [string]$c.DriveLetter
+    $dl = $c.Letter
+    $letter = Get-FreeLetter
+    if (-not $letter) { $errs += 'no free drive letter'; continue }
+    # ---- method A: Storage cmdlets (Get-Partition / Resize-Partition / Format-Volume)
     $didShrink = $false
     $np = $null
+    $errA = ''
     try {
       $p = Get-Partition -DriveLetter $dl -ErrorAction Stop | Where-Object { $_.Type -eq 'Basic' } | Select-Object -First 1
-      if (-not $p) { $errs += ($dl + ': no basic partition'); continue }
+      if (-not $p) { throw 'no basic partition' }
       $sup = Get-PartitionSupportedSize -DriveLetter $dl -ErrorAction Stop
       $newSize = [int64]([math]::Floor(($p.Size - $need) / 1MB) * 1MB)
-      if ($newSize -lt $sup.SizeMin) { $errs += ($dl + ': shrink below minimum (shrinkable=' + [math]::Round(($p.Size - $sup.SizeMin) / 1GB, 2) + 'GB)'); continue }
-      $letter = $null
-      foreach ($L in @('X','Y','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F')) { if (-not (Get-Volume -DriveLetter $L -ErrorAction SilentlyContinue)) { $letter = $L; break } }
-      if (-not $letter) { throw 'no free drive letter' }
+      if ($newSize -lt $sup.SizeMin) { throw ('shrink below minimum (shrinkable=' + [math]::Round(($p.Size - $sup.SizeMin) / 1GB, 2) + 'GB)') }
       Resize-Partition -DriveLetter $dl -Size $newSize -ErrorAction Stop
       $didShrink = $true
       $np = New-Partition -DiskNumber $p.DiskNumber -Offset ($p.Offset + $newSize) -Size $need -DriveLetter $letter -ErrorAction Stop
@@ -903,15 +939,50 @@ try {
       Emit 'SRC_LETTER' $dl
       Emit 'SRC_DISKN' ([string]$p.DiskNumber)
       Emit 'SRC_PARTN' ([string]$p.PartitionNumber)
+      Emit 'METHOD' 'storage'
       exit 0
     } catch {
-      $errs += ($dl + ': ' + $_.Exception.Message)
-      if ($np) {
-        try { Remove-Partition -DiskNumber $np.DiskNumber -PartitionNumber $np.PartitionNumber -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+      $errA = $_.Exception.Message
+      if ($np) { try { Remove-Partition -DiskNumber $np.DiskNumber -PartitionNumber $np.PartitionNumber -Confirm:$false -ErrorAction SilentlyContinue } catch {} }
+      if ($didShrink) { try { $mx = (Get-PartitionSupportedSize -DriveLetter $dl).SizeMax; Resize-Partition -DriveLetter $dl -Size $mx -ErrorAction SilentlyContinue } catch {} }
+    }
+    # ---- method B: diskpart fallback (independent of the Storage PowerShell module)
+    $dpFile = Join-Path $env:TEMP ('nvu_dp_' + [guid]::NewGuid().ToString('N') + '.txt')
+    $dpOut = ''
+    try {
+      $dpTxt = "select volume=$dl`r`nshrink desired=$SizeMB minimum=$SizeMB`r`ncreate partition primary size=$SizeMB`r`nformat fs=fat32 quick label=NVUEFI`r`nassign letter=$letter`r`nexit`r`n"
+      Set-Content -Path $dpFile -Value $dpTxt -Encoding ASCII -Force
+      $oldEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+      $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String)
+      $ErrorActionPreference = $oldEap
+      Remove-Item $dpFile -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 800
+      $chk = @(Get-FixedVols) | Where-Object { $_.Letter -eq $letter -and $_.Label -eq 'NVUEFI' } | Select-Object -First 1
+      if ($chk) {
+        $ids = Resolve-PartIds $letter
+        Emit 'RESULT' 'CREATED'
+        Emit 'LETTER' ([string]$letter)
+        if ($ids) { Emit 'DISKN' $ids.Disk; Emit 'PARTN' $ids.Part }
+        Emit 'SRC_LETTER' $dl
+        Emit 'METHOD' 'diskpart'
+        exit 0
       }
-      if ($didShrink) {
-        try { $mx = (Get-PartitionSupportedSize -DriveLetter $dl).SizeMax; Resize-Partition -DriveLetter $dl -Size $mx -ErrorAction SilentlyContinue } catch {}
-      }
+      # best-effort rollback: remove new partition if present, extend source back
+      $rb1 = Join-Path $env:TEMP ('nvu_rb1_' + [guid]::NewGuid().ToString('N') + '.txt')
+      Set-Content -Path $rb1 -Value "select volume=$letter`r`ndelete partition override`r`nexit`r`n" -Encoding ASCII -Force
+      $oldEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+      & diskpart.exe /s $rb1 2>&1 | Out-Null
+      Remove-Item $rb1 -ErrorAction SilentlyContinue
+      $rb2 = Join-Path $env:TEMP ('nvu_rb2_' + [guid]::NewGuid().ToString('N') + '.txt')
+      Set-Content -Path $rb2 -Value "select volume=$dl`r`nextend`r`nexit`r`n" -Encoding ASCII -Force
+      & diskpart.exe /s $rb2 2>&1 | Out-Null
+      $ErrorActionPreference = $oldEap
+      Remove-Item $rb2 -ErrorAction SilentlyContinue
+      $tail = ($dpOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^(Microsoft DiskPart|Copyright|On computer|DISKPART>)' } | Select-Object -Last 3) -join ' / '
+      $errs += ($dl + ': storage=[' + $errA + '] diskpart=[' + $tail + ']')
+    } catch {
+      Remove-Item $dpFile -ErrorAction SilentlyContinue
+      $errs += ($dl + ': storage=[' + $errA + '] diskpart=[' + $_.Exception.Message + ']')
     }
   }
   Emit 'RESULT' 'NOSPACE'
@@ -925,31 +996,63 @@ try {
 """
 
 PS_REMOVE_PARTITION = r"""
-param([int]$DiskNumber, [int]$PartitionNumber)
+param([int]$DiskNumber = -1, [int]$PartitionNumber = -1, [string]$Letter = '', [string]$SrcLetter = '')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 function Emit([string]$k, [string]$v) { Write-Output ($k + '=' + $v) }
+function Run-Dp([string]$txt) {
+  $f = Join-Path $env:TEMP ('nvu_dp_' + [guid]::NewGuid().ToString('N') + '.txt')
+  Set-Content -Path $f -Value $txt -Encoding ASCII -Force
+  $oldEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  $o = (& diskpart.exe /s $f 2>&1 | Out-String)
+  $ErrorActionPreference = $oldEap
+  Remove-Item $f -ErrorAction SilentlyContinue
+  return $o
+}
 try {
-  $parts = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction Stop | Sort-Object Offset)
-  $idx = -1
-  for ($i=0; $i -lt $parts.Count; $i++) { if ($parts[$i].PartitionNumber -eq $PartitionNumber) { $idx = $i } }
-  if ($idx -lt 0) { Emit 'RESULT' 'NOTFOUND'; exit 0 }
-  $prev = $null
-  for ($i = $idx - 1; $i -ge 0; $i--) { if ($parts[$i].PartitionNumber -ne $PartitionNumber) { $prev = $parts[$i]; break } }
-  $hasPrevLetter = $false
-  if ($prev -and $prev.DriveLetter -and ([string]$prev.DriveLetter).Length -ge 1) { $hasPrevLetter = $true }
-  if ($hasPrevLetter) {
-    try { $v = Get-Volume -DriveLetter $prev.DriveLetter -ErrorAction Stop; if ($v.FileSystem -eq 'FAT32') { $hasPrevLetter = $false } } catch { $hasPrevLetter = $false }
-  }
-  Remove-Partition -DiskNumber $DiskNumber -PartitionNumber $PartitionNumber -Confirm:$false -ErrorAction Stop
-  Emit 'RESULT' 'REMOVED'
-  if ($hasPrevLetter) {
+  # method A: Storage cmdlets with disk/partition numbers
+  if ($DiskNumber -ge 0 -and $PartitionNumber -ge 0) {
     try {
-      $mx = (Get-PartitionSupportedSize -DriveLetter $prev.DriveLetter -ErrorAction Stop).SizeMax
-      Resize-Partition -DriveLetter $prev.DriveLetter -Size $mx -ErrorAction Stop
-      Emit 'EXTEND' ('OK ' + $prev.DriveLetter)
-    } catch { Emit 'EXTEND' ('FAILED ' + $_.Exception.Message) }
-  } else { Emit 'EXTEND' 'SKIPPED' }
+      $parts = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction Stop | Sort-Object Offset)
+      $idx = -1
+      for ($i=0; $i -lt $parts.Count; $i++) { if ($parts[$i].PartitionNumber -eq $PartitionNumber) { $idx = $i } }
+      if ($idx -lt 0) { Emit 'RESULT' 'NOTFOUND'; exit 0 }
+      $prev = $null
+      for ($i = $idx - 1; $i -ge 0; $i--) { if ($parts[$i].PartitionNumber -ne $PartitionNumber) { $prev = $parts[$i]; break } }
+      $hasPrevLetter = $false
+      if ($prev -and $prev.DriveLetter -and ([string]$prev.DriveLetter).Length -ge 1) { $hasPrevLetter = $true }
+      Remove-Partition -DiskNumber $DiskNumber -PartitionNumber $PartitionNumber -Confirm:$false -ErrorAction Stop
+      Emit 'RESULT' 'REMOVED'
+      if ($hasPrevLetter) {
+        try {
+          $mx = (Get-PartitionSupportedSize -DriveLetter $prev.DriveLetter -ErrorAction Stop).SizeMax
+          Resize-Partition -DriveLetter $prev.DriveLetter -Size $mx -ErrorAction Stop
+          Emit 'EXTEND' ('OK ' + $prev.DriveLetter)
+        } catch { Emit 'EXTEND' ('FAILED ' + $_.Exception.Message) }
+      } else { Emit 'EXTEND' 'SKIPPED' }
+      exit 0
+    } catch { }
+  }
+  # method B: diskpart by drive letter (works even if Storage module is broken)
+  if ($Letter) {
+    $o = Run-Dp ("select volume=$Letter`r`ndelete partition override`r`nexit`r`n")
+    Start-Sleep -Milliseconds 700
+    $still = $null
+    try { $still = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $Letter + ":'") -ErrorAction SilentlyContinue } catch {}
+    if ($still) {
+      $tail = ($o -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Last 2) -join ' / '
+      Emit 'RESULT' 'ERROR'
+      Emit 'DETAIL' ('diskpart delete failed: ' + $tail)
+      exit 1
+    }
+    Emit 'RESULT' 'REMOVED'
+    Emit 'EXTEND' ('SKIPPED')
+    if ($SrcLetter) {
+      try { [void](Run-Dp ("select volume=$SrcLetter`r`nextend`r`nexit`r`n")); Emit 'EXTEND' ('DISKPART ' + $SrcLetter) } catch {}
+    }
+    exit 0
+  }
+  Emit 'RESULT' 'NOTFOUND'
   exit 0
 } catch {
   Emit 'RESULT' 'ERROR'
@@ -1446,14 +1549,26 @@ class RevertWorker(QThread):
             self.log("▶ [4/4] 删除 NVUEFI 分区并回收空间 ...")
             stk = st.get("stick") or {}
             disk, part = stk.get("disk"), stk.get("partition")
-            if disk is None or part is None:
+            lt = (stk.get("letter") or "").strip().rstrip(":")
+            src_lt = (stk.get("src_letter") or "").strip().rstrip(":")
+            try:
+                disk_i = int(str(disk)) if disk not in (None, "", "None") else -1
+            except Exception:
+                disk_i = -1
+            try:
+                part_i = int(str(part)) if part not in (None, "", "None") else -1
+            except Exception:
+                part_i = -1
+            if disk_i < 0 and not lt:
                 self.log("    没有分区记录，跳过。")
             else:
-                rc, out, err = run_ps_text(PS_REMOVE_PARTITION, ["-DiskNumber", disk, "-PartitionNumber", part], timeout=180)
+                rc, out, err = run_ps_text(PS_REMOVE_PARTITION,
+                                           ["-DiskNumber", str(disk_i), "-PartitionNumber", str(part_i),
+                                            "-Letter", lt, "-SrcLetter", src_lt], timeout=180)
                 kv = parse_kv(out)
                 if kv.get("RESULT") == "REMOVED":
                     ext = kv.get("EXTEND", "")
-                    self.log(f"    已删除磁盘{disk} 分区{part}；空间回收：{ext}")
+                    self.log(f"    已删除 NVUEFI 分区；空间回收：{ext}")
                     summary.append("NVUEFI 分区已删除")
                 else:
                     self.log(f"    删除分区未完成：{kv.get('DETAIL') or kv.get('RESULT') or (out + err)[-300:]}")

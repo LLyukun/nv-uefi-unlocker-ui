@@ -1,5 +1,5 @@
 ============================================================
-  NV 开核工具 (NvUnlockTool) v1.3.1  使用说明
+  NV 开核工具 (NvUnlockTool) v1.3.2  使用说明
 ============================================================
 
 一、这是什么
@@ -160,11 +160,15 @@
  5. 我的显卡是 RTX 30 / 40 系或 GTX 16 系：
     v1.3.0 起已支持。GTX 16 / RTX 20 可回收 TPC 增加核心数；RTX 30 / 40 默认固件路线只解锁
     SS / Quadro 特性（Tensor 等性能路径），不回收 TPC 核心，界面结论与弹窗会如实说明。
- 6. 报“创建 NVUEFI 分区失败（NOSPACE）…… free=…GB”：
-    说明没有任何 NTFS 固定分区同时满足“剩余空间 ≥ 1 GB 且可压缩”。看报错里每个盘的 free 值：
-    把任意一个 NTFS 分区腾出至少 1 GB 可用空间（清空回收站、删除临时文件、powercfg /h off 关闭
-    休眠以释放 hiberfil.sys）后重试。工具只需要 512 MB 分区存约 70 MB 载荷；已有 NVUEFI 分区时
-    会直接复用，不再要求空间。
+ 6. 报“创建 NVUEFI 分区失败（NOSPACE）”：
+    · 若 DETAIL 里列出各盘的 `free=…GB`：说明没有任何 NTFS 固定分区同时满足“剩余空间 ≥ 1 GB
+      且可压缩”。把任意一个 NTFS 分区腾出至少 1 GB 可用空间（清空回收站、删除临时文件、
+      powercfg /h off 关闭休眠以释放 hiberfil.sys）后重试。工具只需要 512 MB 分区存约 70 MB
+      载荷；已有 NVUEFI 分区时会直接复用，不再要求空间。
+    · 若 DETAIL 显示 `volume enumeration failed` / `no volumes with drive letters`：这是系统
+      的 PowerShell 存储模块（Get-Volume / Get-Partition）异常、枚举不到磁盘，并非磁盘没空间。
+      v1.3.2 起改用 WMI `Win32_LogicalDisk` 枚举磁盘，并在存储 cmdlet 不可用时自动退回系统
+      自带的 `diskpart` 完成压缩 / 新建 / 格式化，不再依赖 PowerShell 存储模块。
  7. 报“检测到安全启动已开启”：
     v1.3.1 起会弹窗拦截：安全启动开启时固件不加载未签名的解锁器。请重启进入 BIOS/UEFI 关闭
     Secure Boot，保存后再运行本工具开核。若选择“仍要部署”，文件虽会写入，但仍需关闭 Secure
@@ -181,6 +185,13 @@
 
 十、更新记录
 ------------------------------------------------------------
+  v1.3.2：修复部分机器上分区脚本枚举不到磁盘 ——
+          · 报错“no volumes with drive letters / volume enumeration failed”的根因是系统
+            PowerShell 存储模块（Get-Volume）返回空，与磁盘空间无关；
+          · 分区脚本改用 WMI Win32_LogicalDisk 枚举磁盘与卷标，识别已有 NVUEFI 分区复用；
+          · 存储 cmdlet 不可用时自动退回系统自带 diskpart 完成压缩 / 新建 FAT32 / 格式化 /
+            分配盘符，并支持失败回滚；还原删分区同样增加 diskpart 按盘符删除的兜底方案；
+          · 已部署过的机器无需重新部署，只需在报错机器上换用新 exe。
   v1.3.1：修复小磁盘 / 安全启动场景 ——
           · NVUEFI 分区从 2.5 GB 缩小到 512 MB（载荷仅约 70 MB），所需空闲空间从 ≥ 6 GB 降到
             ≥ 1 GB，并在空间不足的报错中列出各磁盘分区的实际剩余空间；

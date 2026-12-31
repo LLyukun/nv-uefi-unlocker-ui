@@ -2,7 +2,7 @@
 
 > **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.3.1-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.3.2-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -82,7 +82,7 @@
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.3.1-win64.zip`（约 40 MB，已包含编译好的 `NvUnlockTool.exe` 与上游 `nv-uefi-unlocker` 全部文件，**开箱即用、无需 U 盘**）。
+2. 下载 `NvUnlockTool-v1.3.2-win64.zip`（约 40 MB，已包含编译好的 `NvUnlockTool.exe` 与上游 `nv-uefi-unlocker` 全部文件，**开箱即用、无需 U 盘**）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -155,6 +155,8 @@
 程序只对 NTFS 分区尾部未使用的空间做压缩来新建 `NVUEFI`，不会格式化你的数据分区；`state.json` 会记录分区编号，还原时可选删除该分区并扩展回原分区。仍建议重要数据提前备份，并保证分区至少有 1 GB 空闲空间。
 
 若提示 `创建 NVUEFI 分区失败（NOSPACE）`，报错里会列出各盘 `free=…GB`：把任意一个 NTFS 分区腾出 ≥ 1 GB 即可（清空回收站、临时文件、`powercfg /h off` 关闭休眠释放 `hiberfil.sys`）。工具只需要 512 MB 分区，不再像 v1.3.0 那样要求 6 GB。
+
+若报错是 `no volumes with drive letters` 或 `volume enumeration failed`，说明该机器上 PowerShell 的存储模块（`Get-Volume` / `Get-Partition`）异常返回空，**不是磁盘没空间**。v1.3.2 起改用 WMI `Win32_LogicalDisk` 枚举卷，并自动退回系统自带 `diskpart` 完成压缩、新建、格式化与分配盘符，不依赖 PowerShell 存储模块。
 </details>
 
 <details>
@@ -267,6 +269,9 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.3.2**
+  - **修复 `no volumes with drive letters` / `volume enumeration failed`**：根因是部分机器上 Windows PowerShell 存储模块（`Get-Volume`）返回空，与磁盘空间无关。分区脚本改用 WMI `Win32_LogicalDisk` 枚举卷，并在存储 cmdlet 不可用时自动退回系统自带 `diskpart` 完成压缩 / 新建 FAT32 / 格式化 / 分配盘符，失败时自动回滚；还原删分区也增加了 `diskpart` 按盘符删除并扩回原分区的兜底。
+  - 已部署 v1.3.0 / v1.3.1 的用户无需重新部署；仅在报错的那台机器上换用新 exe 即可。
 - **v1.3.1**
   - **修复小磁盘 `NOSPACE`**：`NVUEFI` 分区从 2.5 GB 缩小为 512 MB（载荷仅约 70 MB），所需空闲空间从 ≥ 6 GB 降到 ≥ 1 GB；创建失败时在报错中列出各分区实际剩余空间，并在失败回滚时清理半成品分区、把空间扩回原分区。
   - **安全启动防护**：检测到 Secure Boot 开启时弹窗警告并默认引导去 BIOS 关闭（可显式选择「仍要部署」），部署完成卡片与重启确认弹窗再次提醒。
