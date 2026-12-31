@@ -1,8 +1,8 @@
 # NV 开核工具 · nv-uefi-unlocker-ui
 
-> **RTX 20 系（Turing）显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
+> **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.2.1-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.3.0-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -12,8 +12,14 @@
 ## ⚠️ 先看这里
 
 - 本工具通过修改显卡驱动注册表、压缩磁盘分区、添加固件启动项来解锁非官方核心，属于**非官方硬件修改**，可能导致稳定性问题或影响保修，**风险自负**。
-- 只建议在 **Windows 10 / 11 x64 + UEFI 启动 + GPT 磁盘 + NVIDIA RTX 20 系显卡** 的机器上使用。
+- 只建议在 **Windows 10 / 11 x64 + UEFI 启动 + GPT 磁盘** 的机器上使用，支持显卡：
+  - **GTX 16 系**（Turing TU116 / TU117）
+  - **RTX 20 系**（Turing TU102 / TU104 / TU106）
+  - **RTX 30 系**（Ampere GA102 / GA103 / GA104 / GA106 / GA107，含笔记本与台式）
+  - **RTX 40 系**（Ada AD102 / AD103 / AD104 / AD106 / AD107，含笔记本与台式）
+  - 不支持：Pascal 及更早、GA100（A100 等）、RTX 50 系（Blackwell）；界面会提示「不在支持范围」且不做任何写入。
 - 开核状态是**易失**的（断电/重启后失效），但程序会写入固件启动项，**以后每次开机自动重新解锁**，所以你只需要操作一次。
+- **各系列能力不同**：GTX 16 / RTX 20（Turing）可回收被屏蔽的 TPC **增加核心数**；RTX 30 / RTX 40 默认固件路线只解锁 **SS / Quadro 特性（Tensor 等性能路径）**，**不回收 TPC 核心**（核心数不变）。详见下方「[各系列能解锁什么](#-各系列能解锁什么)」。
 - 请先完整阅读本说明，尤其是「[免 U 盘是什么原理](#-免-u-盘是怎么做到的)」和「[常见问题](#-常见问题)」。
 
 ---
@@ -22,25 +28,36 @@
 
 [nv-uefi-unlocker](https://github.com/physicsdolphin/nv-uefi-unlocker) 是优秀的开源 UEFI 预驱动解锁工具，传统用法需要制作 U 盘、进固件引导加载器手动操作。本项目是它的 **Windows 图形界面封装**，并补上了完整的一键闭环：
 
-- **查核**：只读调用 `ssdiag` 读取熔丝 / 拓扑，画出每个 GPC × TPC 的 **ON / OFF / DEF / REC** 矩阵，直接告诉你「能不能开核」。
-- **免 U 盘一键开核**：不用 U 盘、不用进 BIOS 手动选启动项。点一下「开始开核 →」，程序自动压缩空闲分区建 `NVUEFI` 分区、生成并写入解锁载荷、修改驱动注册表、添加并置顶 `NVUEFI-Unlocker` 固件启动项。
+- **查核**：只读调用 `ssdiag` 读取熔丝 / 拓扑，按芯片真实布局画出 GPC × TPC 的 **ON / OFF / REC / DEF** 矩阵，直接告诉你「能不能开核」。
+- **免 U 盘一键开核**：不用 U 盘、不用进 BIOS 手动选启动项。点一下「开始开核 →」，程序自动压缩空闲分区建 `NVUEFI` 分区、生成并写入**全家族解锁载荷**（GTX 16 / RTX 20 / 30 / 40 通用）、修改驱动注册表、添加并置顶 `NVUEFI-Unlocker` 固件启动项。
 - **开机自动解锁**：以后每次开机，固件引导器会在版本画面 **5 秒倒计时**（按任意键可跳过）后自动执行解锁，然后自动进入 Windows。
 - **一键还原 / 回退**：删除固件启动项、恢复显卡驱动注册表、清理解锁器文件，可同时删除 `NVUEFI` 分区并把空间还给原分区。
-- **性能定位横幅**：按当前激活的 SM / CUDA 数在同架构 Turing 显卡中线性换算，显示「目前显卡性能约等于 **RTX 2080 SUPER · 100% 状态**」，并给满血度、出厂收益对比与开核后的预计定位。
-- **可视化与可追溯**：核心矩阵、PLM 门、解锁判定、驱动模式（GSP / Legacy）、金丝雀状态、ReBAR、RTD3、流水线校验、GPU 实时状态一目了然；支持**复制报告**和**导出完整诊断报告**（含原始 ssdiag 输出）。
-- **界面友好**：PySide6 深色主题、自适应窗口、无滚动条、应用图标、日志可折叠；只用替换目录里的 `nv-uefi-unlocker` 文件夹即可跟进上游更新。
+- **性能定位横幅**：按当前激活的 SM / CUDA 数在同架构参考卡中线性换算（Turing 每 SM 64 CUDA，Ampere / Ada 每 SM 128 CUDA），显示「目前显卡性能约等于 **RTX 3070 · 100% 状态**」，并给满血度、出厂收益对比与开核后的预计定位。
+- **可视化与可追溯**：核心矩阵、解锁判定、驱动模式（GSP / Legacy / 驱动默认）、金丝雀状态、ReBAR、RTD3、流水线校验、GPU 实时状态一目了然；支持**复制报告**和**导出完整诊断报告**（含原始 ssdiag 输出）。
+- **界面友好**：PySide6 深色主题、自适应窗口、无滚动条（最大 12 行 GPC 矩阵也自动压缩行高适配 1080p）、应用图标、日志可折叠；只用替换目录里的 `nv-uefi-unlocker` 文件夹即可跟进上游更新。
+
+## 🧩 各系列能解锁什么
+
+| 系列 | 架构 / 芯片 | SS / Quadro 特性 | TPC 核心回收（增加 SM / CUDA） |
+| --- | --- | --- | --- |
+| GTX 16 系 | Turing · TU116 / TU117 | 支持 | **支持**（`tpc_unlock = all-off`，GTX 16 使用 `v67-tu11x-four-plm.bin`） |
+| RTX 20 系 | Turing · TU102 / TU104 / TU106 | 支持 | **支持**（`tpc_unlock = all-off`；整组关闭的 GPC 行同时写 `gpc_unlock = all-off`） |
+| RTX 30 系 | Ampere · GA102 / 103 / 104 / 106 / 107 | 支持 | 默认固件路线不回收；GA102 拒绝 `all-off`，需实验性定制载荷，本工具不启用 |
+| RTX 40 系 | Ada · AD102 / 103 / 104 / 106 / 107 | 支持 | 默认固件路线不回收；需系统内实验路线（`ssdiag --ovr-race`），不在默认流程内 |
+
+> 结论：**GTX 16 / RTX 20** 既解锁特性也能「开核」增加核心数；**RTX 30 / RTX 40** 只解锁 SS / Quadro 特性（Tensor 等性能路径），核心数保持出厂值。界面结论、确认弹窗与报告都会如实写出这一点，不做夸大。
 
 ## 🧩 功能一览
 
 | 模块 | 说明 |
 | --- | --- |
 | 一键查核 | 启动后自动只读诊断（约 30~90 秒），不写任何寄存器；随时可「重新检查」 |
-| 核心矩阵 | 6 个 GPC × 4 个 TPC（TU102 为 6 个 TPC），逐格显示 ON / OFF / DEF / REC 与每行激活数 |
-| 性能定位 | 顶部横幅：约等于哪张卡、百分比、满血度、开核收益；随当前激活核心数动态变化 |
-| 免 U 盘开核 | 自动建 2.5 GB FAT32 `NVUEFI` 分区 + `make-usbroot.ps1` 生成载荷（含 `tpc_unlock=all-off`）+ 注册表 + 固件启动项 |
+| 核心矩阵 | 按芯片布局显示 3~12 个 GPC、每 GPC 4~6 TPC（AD103 为 6/6/6/4/6/6/6 混合宽度），逐格显示 ON / OFF / REC / DEF / 整组 GPC 关闭，以及每行激活数 |
+| 性能定位 | 顶部横幅：约等于哪张卡、百分比、满血度、开核收益；随当前激活核心数动态变化，按架构分别换算 |
+| 免 U 盘开核 | 自动建 2.5 GB FAT32 `NVUEFI` 分区 + `make-usbroot.ps1 -Family all` 生成全家族载荷 + 按家族改注册表 + 固件启动项 |
 | 开机自动 | `NVUEFI-Unlocker` 启动项置顶于 `fwbootmgr`，5 秒倒计时自动执行后链回 Windows Boot Manager |
-| 重新部署 | 已满血时可「重新部署（修复启动项）」，不改当前运行状态，重启后新部署生效 |
-| 一键还原 | 删除启动项、恢复注册表、清理文件；可选删除分区并回收空间 |
+| 重新部署 | 已满血 / 已解锁时可「重新部署（修复启动项）」，不改当前运行状态，重启后新部署生效 |
+| 一键还原 | 删除启动项、恢复注册表（按 `state.json` 备份的原值）、清理文件；可选删除分区并回收空间 |
 | 诊断报告 | 复制到剪贴板 / 导出到桌面 `NvUnlockTool_report_*.txt`（含原始输出，UTF-8 BOM） |
 | 状态留存 | `C:\ProgramData\NvUnlockTool\state.json` 保存原注册表值与分区信息，重复部署不丢原值 |
 
@@ -48,19 +65,24 @@
 
 传统 nv-uefi-unlocker 需要 U 盘制作可引导的 EFI 目录，每次开机按快捷键从 U 盘启动。本工具把整套流程搬到了本机硬盘，**完全不需要 U 盘**：
 
-1. **自动建分区**：程序内嵌 PowerShell / diskpart 脚本，自动找一个空闲空间 ≥ 6 GB 的 NTFS 固定分区，从尾部压缩出 **2.5 GB FAT32 分区**，卷标 `NVUEFI`（如果已有可复用的 `NVUEFI` 分区则直接复用，不重复压缩）。
-2. **生成并写入载荷**：调用上游 `make-usbroot.ps1 -Family tu10x -NoInstallPrompt -AutoRun 5 -ChainTarget windows`，把 EFI 引导文件、解锁载荷 `v67-tu10x-four-plm.bin` 与 `tx.ini` 写入 `NVUEFI` 分区；`tx.ini` 会写入 `i_know_what_i_am_doing`、`chain_target=\EFI\Microsoft\Boot\bootmgfw.efi` 与 `tpc_unlock = all-off`。
-3. **驱动侧准备**：写入 `EnableGpuFirmware=1`（GSP）、`EnableRuntimePowerManagement=0`（关闭 RTD3，防止掉锁/睡眠蓝屏）、`HiberbootEnabled=0`（关闭快速启动）；原始值保存在 `state.json`，方便还原。
+1. **自动建分区**：程序内嵌 PowerShell 脚本，自动找一个空闲空间 ≥ 6 GB 的 NTFS 固定分区，从尾部压缩出 **2.5 GB FAT32 分区**，卷标 `NVUEFI`（如果已有可复用的 `NVUEFI` 分区则直接复用，不重复压缩）。
+2. **生成并写入全家族载荷**：调用上游 `make-usbroot.ps1 -Family all -NoInstallPrompt -AutoRun 5 -ChainTarget windows`，一次生成 GTX 16 / RTX 20 / 30 / 40 四代资产（约 32 个文件、70 MB，含 `booter_load_*`、`fwimage_*`、`gsp_boot_*`、`v67-*-four-plm.bin`、`scrubber_ad10x.bin`、`sec2_bl_tu11x.bin` 等）。同一块 `NVUEFI` 分区可在任意一代显卡上使用，loader 会按当前显卡家族自动挑选资产。
+3. **按家族微调 `tx.ini` 与注册表**：
+   - **GTX 16 / RTX 20（Turing）**：`tx.ini` 追加 `tpc_unlock = all-off`（存在整组关闭的 GPC 行时再追加 `gpc_unlock = all-off`）；注册表写入 `EnableGpuFirmware=1`（GSP）、`EnableRuntimePowerManagement=0`（关闭 RTD3，防止掉锁/睡眠蓝屏）、`HiberbootEnabled=0`（关闭快速启动）。
+   - **RTX 30 / RTX 40**：**不写** `tpc_unlock` / `gpc_unlock`，**不强制**改 `EnableGpuFirmware`（保持驱动默认），只关 RTD3 与快速启动。
+   - 原始值全部保存在 `state.json`，方便还原。
 4. **固件启动项**：用 `bcdedit` 创建指向 `NVUEFI` 分区的固件启动项 `NVUEFI-Unlocker`，并置顶到 `fwbootmgr` 的 `displayorder`。
-5. **每次开机自动跑**：开机时 UEFI 固件直接加载 `NVUEFI` 分区里的解锁器 → 屏幕显示版本画面并倒计时 5 秒（按任意键可中止）→ 自动解锁 TPC 与 SS/Quadro 特性 → 自动链回 Windows Boot Manager 正常进系统。
-6. **重启生效**：部署完成点「立即重启」后，进系统再打开本工具，应看到矩阵全绿（如 RTX 2070 SUPER：20 TPC / 40 SM → **24 TPC / 48 SM，3072 CUDA ≈ RTX 2080 SUPER 满血**）。
+5. **每次开机自动跑**：开机时 UEFI 固件直接加载 `NVUEFI` 分区里的解锁器 → 屏幕显示版本画面并倒计时 5 秒（按任意键可中止）→ 自动执行解锁 → 自动链回 Windows Boot Manager 正常进系统。
+6. **重启生效**：部署完成点「立即重启」后，进系统再打开本工具：
+   - GTX 16 / RTX 20：应看到矩阵原本关闭的健康 TPC 变为绿色 ON（如 RTX 2070 SUPER：20 TPC / 40 SM → **24 TPC / 48 SM，3072 CUDA ≈ RTX 2080 SUPER 满血**；GTX 1660 SUPER：11/12 TPC → 12/12 TPC、22 → 24 SM）；
+   - RTX 30 / RTX 40：矩阵与核心数不变，VERDICT 变为 `UNLOCKED`、SS 覆盖值生效，结论「已解锁 · 特性生效」。
 
 > 为什么每次开机都要跑？因为解锁写的是易失寄存器/特性覆盖，断电或重启会恢复出厂状态；固件启动项负责每次开机自动重放，所以使用上等同于「永久生效」，但断电不会损坏显卡，随时可用「还原」回到出厂。
 
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.2.1-win64.zip`（约 40 MB，已包含编译好的 `NvUnlockTool.exe` 与上游 `nv-uefi-unlocker` 全部文件，**开箱即用、无需 U 盘**）。
+2. 下载 `NvUnlockTool-v1.3.0-win64.zip`（约 40 MB，已包含编译好的 `NvUnlockTool.exe` 与上游 `nv-uefi-unlocker` 全部文件，**开箱即用、无需 U 盘**）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -78,12 +100,12 @@
 1. **自动查核**：打开程序后自动运行只读诊断（约 30~90 秒，首次加载探针驱动稍慢），不要关闭程序。
 2. **看结论**：
    - 顶部横幅：当前性能定位（约等于哪张卡、多少 %、满血度）。
-   - 核心矩阵：哪些 TPC 是 `ON` / `OFF` / `DEF`。
-   - 结论卡片：绿色「可以开核」→ 可继续；「已开核 · 满血」→ 已完成；红色「不可开核」→ 按提示排查。
-3. **点「开始开核 →」**：确认弹窗里会列出将回收的核心数量与所有更改，点「是，开始开核」。
-4. **等待 2~5 分钟**：程序依次执行「准备分区 → 生成载荷 → 写入分区 → 驱动注册表 → 固件启动项」，过程中不要关闭程序或断电。
+   - 核心矩阵：哪些 TPC 是 `ON` / `OFF` / `DEF` / `REC`，是否有整组 GPC 关闭。
+   - 结论卡片：蓝色「可以开核」→ 可继续；绿色「已开核 · 满血 / 已解锁 · 特性生效」→ 已完成；红色「不在支持范围 / 无法读取」→ 按提示排查。
+3. **点「开始开核 →」**：确认弹窗里会按你的显卡系列列出将执行的操作（Turing 会列出将回收的 TPC 位置；RTX 30 / 40 会明确提示只解锁 SS / Quadro 特性、核心数不变），点「是，开始开核」。
+4. **等待 2~5 分钟**：程序依次执行「准备分区 → 生成全家族载荷 → 写入分区 → 驱动注册表 → 固件启动项」，过程中不要关闭程序或断电。
 5. **重启电脑**：部署完成后点「立即重启」。重启时屏幕会出现解锁器版本画面并倒计时 **5 秒**，**请不要按键**，让它自动执行；随后会自动进入 Windows。
-6. **验证**：进系统后再次打开本工具，应显示满血；每个 GPC 的 TPC 状态一目了然。
+6. **验证**：进系统后再次打开本工具，查看矩阵与结论徽章；每个 GPC 的 TPC 状态一目了然。
 7. **想回退**：点左下角「还原 / 回退」，按提示选择是否同时删除 `NVUEFI` 分区，重启后即恢复出厂状态。
 
 > 提示：点击「展开 ▾」可查看完整运行日志；「复制报告」/「导出报告」会把结论、矩阵、明细、校验、日志（导出还含原始 ssdiag 输出）整理成文本，便于排查问题或反馈 Issue。
@@ -93,8 +115,8 @@
 | 项目 | 要求 |
 | --- | --- |
 | 系统 | Windows 10 / 11 x64，**UEFI 启动 + GPT 磁盘**（Legacy/BIOS + MBR 不支持） |
-| 显卡 | NVIDIA **RTX 20 系**（Turing TU102 / TU104 / TU106）；本 UI 当前仅支持该系列，其他芯片会提示「不在支持范围」且不做任何写入 |
-| 驱动 | NVIDIA 官方驱动已正常安装；建议开启 GSP 固件模式（程序会写入 `EnableGpuFirmware=1`） |
+| 显卡 | **GTX 16 系**（TU116/TU117）、**RTX 20 系**（TU102/TU104/TU106）、**RTX 30 系**（GA102/GA103/GA104/GA106/GA107）、**RTX 40 系**（AD102/AD103/AD104/AD106/AD107）；其他芯片提示「不在支持范围」且不做任何写入 |
+| 驱动 | NVIDIA 官方驱动已正常安装（GTX 16 / RTX 20 需 GSP 模式，程序会写入 `EnableGpuFirmware=1`；RTX 30 / 40 保持驱动默认） |
 | BIOS | **Secure Boot 建议关闭**（加载解锁器需要）；关闭 Windows 快速启动（程序也会处理 `HiberbootEnabled=0`） |
 | 磁盘 | 至少有一个 NTFS 固定分区剩余空间 ≥ 6 GB（会压缩出 2.5 GB 的 FAT32 `NVUEFI` 分区） |
 | 权限 | 必须以**管理员身份**运行（exe 已内嵌 `requireAdministrator` manifest，自动弹 UAC） |
@@ -124,7 +146,7 @@
 <details>
 <summary><b>4. 会不会刷坏 VBIOS / 损坏显卡？</b></summary>
 
-本工具**不刷写 VBIOS**，只回收被熔丝主动屏蔽且没有任何缺陷标记（DEF）的健康 TPC；带 `[DEF]` 缺陷位的核心不会被触碰。但开核属于非官方硬件寄存器修改（改驱动注册表、磁盘分区、固件启动项），仍可能导致稳定性问题或影响保修，风险请自行评估；随时可用「还原」回退。
+本工具**不刷写 VBIOS**。GTX 16 / RTX 20 只回收被熔丝主动屏蔽且没有任何缺陷标记（DEF）的健康 TPC，带 `[DEF]` 缺陷位的核心不会被触碰；RTX 30 / RTX 40 默认流程只解锁 SS / Quadro 特性，不改核心数、不触碰被关闭的 TPC。但开核属于非官方硬件寄存器修改（改驱动注册表、磁盘分区、固件启动项），仍可能导致稳定性问题或影响保修，风险请自行评估；随时可用「还原」回退。
 </details>
 
 <details>
@@ -142,19 +164,19 @@
 <details>
 <summary><b>7. 支持 RTX 30 / 40 系或 GTX 16 系吗？</b></summary>
 
-当前 UI 只针对 Turing RTX 20 系实现了解锁判定与载荷选择（`-Family tu10x`），其他芯片会明确提示「不在支持范围」且不写入。上游 nv-uefi-unlocker 有更广支持，可关注其后续适配。
+v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing）** 可回收被屏蔽的健康 TPC 来增加核心数，并解锁 SS / Quadro 特性；**RTX 30（Ampere）/ RTX 40（Ada）** 默认固件路线只解锁 SS / Quadro 特性，不回收 TPC 核心（GA102 需实验性定制载荷，Ada 需系统内 `ssdiag --ovr-race` 生态路线，均不在本工具默认流程内）。程序会按你的显卡芯片自动选择对应家族参数。
 </details>
 
 <details>
 <summary><b>8. 一键还原后没变化？</b></summary>
 
-还原修改的是启动项、注册表与磁盘文件，**需要重启**后才生效；重启后驱动回到出厂模式（如 40 SM / 未解锁）。
+还原修改的是启动项、注册表与磁盘文件，**需要重启**后才生效；重启后驱动回到出厂模式（未解锁）。
 </details>
 
 <details>
 <summary><b>9. 部署记录存在哪？会收集我的数据吗？</b></summary>
 
-- 所有数据都在本机：`C:\ProgramData\NvUnlockTool\state.json`（原注册表值、分区信息）。
+- 所有数据都在本机：`C:\ProgramData\NvUnlockTool\state.json`（原注册表值、分区信息、家族参数）。
 - 本工具**不联网、不上传任何数据**；只有你主动点击「复制报告」或「导出报告」时才会生成本地文本。
 </details>
 
@@ -199,6 +221,13 @@ python -m venv .venv
 .\.venv\Scripts\python.exe app\NvUnlockTool.py
 ```
 
+### 运行解析测试（可选）
+
+```powershell
+python tests\test_families.py   # 多家族解析 / 结论 / 性能定位 / 部署参数测试（自带合成样例，无需显卡）
+python tests\test_parse.py      # 用本机真实 ssdiag 输出（ssdiag_elevated.txt）回归，文件不存在时自动跳过
+```
+
 ### 打包 exe
 
 ```powershell
@@ -217,13 +246,17 @@ python -m venv .venv
 ```text
 nv-uefi-unlocker-ui/
 ├─ app/
-│  ├─ NvUnlockTool.py        # 主程序（单文件 PySide6 GUI + 查核/部署/还原逻辑）
+│  ├─ NvUnlockTool.py        # 主程序（单文件 PySide6 GUI + 查核/部署/还原逻辑，多家族解析）
 │  └─ assets/
 │     └─ icon.ico            # 应用图标（多尺寸，打包进 exe）
 ├─ docs/
 │  ├─ screenshot.png         # 界面预览（README 用）
 │  ├─ icon.png               # 图标源图
 │  └─ 使用说明.txt           # 随 Release 包分发的详细使用说明
+├─ tests/
+│  ├─ families.py            # 合成各家族 ssdiag 样例（GTX 16 / RTX 20 / 30 / 40）
+│  ├─ test_families.py       # 多家族解析 / 结论 / 性能定位 / 部署参数测试
+│  └─ test_parse.py          # 真实 ssdiag 输出回归（缺少样例文件时跳过）
 ├─ LICENSE                   # GPL-2.0
 ├─ README.md
 ├─ requirements.txt
@@ -232,6 +265,13 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.3.0**
+  - 新增 **GTX 16 系（TU116/TU117）、RTX 30 系（GA102/103/104/106/107）、RTX 40 系（AD102/103/104/106/107）** 支持，共 15 个 die。
+  - 家族自动识别与差异处理：Turing 写 `tpc_unlock = all-off` 与 GSP 前置，整组关闭 GPC 行追加 `gpc_unlock = all-off`，GTX 16 使用 `v67-tu11x-four-plm.bin`；RTX 30 / 40 仅解锁 SS / Quadro 特性，不强制 GSP、不写 `tpc_unlock`。
+  - 部署统一 `-Family all` 生成全家族载荷（32 文件 / 约 70 MB），同一 `NVUEFI` 分区四代通用。
+  - 解析适配 ssdiag 0.9.14 四家族输出：家族行、die 拓扑表（含 AD103 混合宽度）、整组 GPC 关闭行、DEF/CP 未映射行、`[DEF]`/`[REC]` 保护、`[PASS] TPC scan` 与 `EN_SW_OVERRIDE` / FEAT 回退解析。
+  - 性能定位按架构区分每 SM CUDA 数（Turing 64 / Ampere·Ada 128）与各自参考卡列表；RTX 30 / 40 因核心数不变不显示开核收益。
+  - 界面适配 12 行 GPC 矩阵（自动压缩行高与间距，1080p 无滚动条），混合宽度 die 不存在的 TPC 列留空，整组关闭 / 未映射单元格提示更准确。
 - **v1.2.1**
   - 界面无滚动条优化：去掉横向滚动区域，默认 1280 宽并随屏幕可用区域自适应；窗口高度随内容自动贴合。
   - 长文本（性能说明、部署状态、明细值、页脚路径等）自动换行，控件不再被右侧截断。

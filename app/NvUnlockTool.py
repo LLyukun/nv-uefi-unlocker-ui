@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 NV 开核工具 (NvUnlockTool)
-GUI wrapper around nv-uefi-unlocker for Turing (RTX 20 series) TPC + SS/Quadro unlock.
+GUI wrapper around nv-uefi-unlocker for GTX 16 / RTX 20 / RTX 30 / RTX 40 series:
+SS/Quadro feature unlock for all four families, plus TPC (and whole-GPC) recovery on Turing.
 Requires: Windows 10/11 x64, UEFI boot, admin rights (manifest requireAdministrator).
 The sibling folder `nv-uefi-unlocker` supplies ssdiag + make-usbroot.ps1; replace its
 contents to update.
@@ -29,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.2.1"
+APP_VER = "1.3.0"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -76,7 +77,91 @@ UNLOCKER_DIR = app_dir() / "nv-uefi-unlocker"
 WORK_DIR = data_dir() / "work"
 STATE_FILE = data_dir() / "state.json"
 
-SUPPORTED_DIES = {"TU102": "RTX 2080 Ti / Titan RTX", "TU104": "RTX 2080 / 2070 / 2060", "TU106": "RTX 2070 / 2060"}
+# ------------------------------------------------------------ families -----
+# 每 TPC = 2 SM；Turing 每 SM 64 CUDA，Ampere GA10x / Ada 每 SM 128 CUDA。
+# tpc_unlock：上游 loader 的 TPC 自动回收（tpc_unlock = all-off）仅在 Turing 上受支持；
+# RTX 30（GA10x）默认载荷只支持 SS/Quadro，TPC 需实验性定制载荷；RTX 40（Ada）需系统内
+# ssdiag --ovr-race 路线，固件默认路线不回收 TPC。
+FAMILIES = {
+    "tu10x": {"series": "RTX 20", "arch": "turing", "arch_cn": "Turing", "cuda_per_sm": 64,
+              "tpc_unlock": True, "gpc_unlock": True, "label": "Turing · tu10x（RTX 20 系）"},
+    "tu11x": {"series": "GTX 16", "arch": "turing", "arch_cn": "Turing", "cuda_per_sm": 64,
+              "tpc_unlock": True, "gpc_unlock": True, "label": "Turing · tu11x（GTX 16 系）"},
+    "ga102": {"series": "RTX 30", "arch": "ampere", "arch_cn": "Ampere", "cuda_per_sm": 128,
+              "tpc_unlock": False, "gpc_unlock": False, "label": "Ampere · ga102（RTX 30 系）"},
+    "ad102": {"series": "RTX 40", "arch": "ada", "arch_cn": "Ada", "cuda_per_sm": 128,
+              "tpc_unlock": False, "gpc_unlock": False, "label": "Ada · ad102（RTX 40 系）"},
+}
+
+# 满 die 规格：每 GPC 的物理 TPC 宽度（与 ssdiag 的 die 表一致；AD103 的 GPC3 为 4 TPC）。
+DIES = {
+    "TU102": {"family": "tu10x", "widths": [6, 6, 6, 6, 6, 6],     "models": "RTX 2080 Ti / TITAN RTX"},
+    "TU104": {"family": "tu10x", "widths": [4, 4, 4, 4, 4, 4],     "models": "RTX 2080 SUPER / 2080 / 2070 SUPER / 2060"},
+    "TU106": {"family": "tu10x", "widths": [6, 6, 6],              "models": "RTX 2070 / 2060 SUPER / 2060"},
+    "TU116": {"family": "tu11x", "widths": [4, 4, 4],              "models": "GTX 1660 Ti / 1660 SUPER / 1660 / 1650 SUPER"},
+    "TU117": {"family": "tu11x", "widths": [4, 4],                 "models": "GTX 1650 / 1630 / MX"},
+    "GA102": {"family": "ga102", "widths": [6] * 7,                "models": "RTX 3090 Ti / 3090 / 3080 Ti / 3080"},
+    "GA103": {"family": "ga102", "widths": [5] * 6,                "models": "RTX 3080 Ti Laptop / 3060 Ti（GA103）"},
+    "GA104": {"family": "ga102", "widths": [4] * 6,                "models": "RTX 3070 Ti / 3070 / 3060 Ti"},
+    "GA106": {"family": "ga102", "widths": [5] * 3,                "models": "RTX 3060 / 3050 8GB"},
+    "GA107": {"family": "ga102", "widths": [5] * 2,                "models": "RTX 3050 / 3050 Ti Laptop / 2050"},
+    "AD102": {"family": "ad102", "widths": [6] * 12,               "models": "RTX 4090 / 4090 D"},
+    "AD103": {"family": "ad102", "widths": [6, 6, 6, 4, 6, 6, 6], "models": "RTX 4080 SUPER / 4080 / 4070 Ti SUPER"},
+    "AD104": {"family": "ad102", "widths": [6] * 5,                "models": "RTX 4070 Ti / 4070 SUPER / 4070"},
+    "AD106": {"family": "ad102", "widths": [6] * 3,                "models": "RTX 4060 Ti / 4060 Ti 16GB / 4070 Laptop"},
+    "AD107": {"family": "ad102", "widths": [4] * 3,                "models": "RTX 4060 / 4060 Laptop / 4050 Laptop"},
+}
+
+
+def dev_family(dev):
+    """PCI device ID → make-usbroot 家族 token（与上游 Get-UnlockFamily 的分段一致）。"""
+    try:
+        n = int(str(dev), 16)
+    except Exception:
+        return ""
+    if 0x1E02 <= n <= 0x1F80:
+        return "tu10x"
+    if 0x1F81 <= n <= 0x1FFF or 0x2182 <= n <= 0x21D1:
+        return "tu11x"
+    if 0x2200 <= n <= 0x223F or 0x2400 <= n <= 0x25FF:
+        return "ga102"
+    if 0x2600 <= n <= 0x28FF:
+        return "ad102"
+    return ""
+
+
+def die_spec(die):
+    """已知 die 的满规格；未知返回 None。"""
+    info = DIES.get((die or "").upper())
+    if not info:
+        return None
+    w = info["widths"]
+    return {"family": info["family"], "widths": w, "gpc": len(w), "tpc": max(w),
+            "full_tpc": sum(w), "full_sm": sum(w) * 2, "models": info.get("models", "")}
+
+
+def layout_text(spec):
+    w = spec["widths"]
+    if len(set(w)) == 1:
+        return f"{len(w)} GPC × {w[0]} TPC × 2 SM"
+    return f"{len(w)} GPC（{'/'.join(str(x) for x in w)} TPC/GPC）× 2 SM"
+
+
+def family_of_scan(d):
+    """当前结果的家族 token（优先 die，其次 PCI device ID）。"""
+    sp = die_spec(d.get("die"))
+    if sp:
+        return sp["family"]
+    return dev_family(d.get("dev") or "")
+
+
+def family_meta(token):
+    return FAMILIES.get(token or "")
+
+
+SUPPORTED_SERIES_TEXT = ("GTX 16 系（TU116/TU117）、RTX 20 系（TU102/TU104/TU106）、"
+                         "RTX 30 系（GA102/GA103/GA104/GA106/GA107）、"
+                         "RTX 40 系（AD102/AD103/AD104/AD106/AD107）")
 
 # ---------------------------------------------------------------- utils ------
 
@@ -185,6 +270,9 @@ def parse_ssdiag(text: str) -> dict:
         "raw": text, "driver_failed": False, "driver_fail_line": "",
         "gpu_name": "", "gpu_id": "", "dev": "", "die": "", "gpc_n": 0, "tpc_n": 0,
         "full_tpc": 0, "active_tpc": 0, "active_sm": 0, "off": 0, "def": 0, "rec": 0,
+        "gpc_off": 0, "gpc_off_pos": [], "unknown_off": 0,
+        "family": "", "arch": "", "series": "", "layout": "", "families": [], "all_devs": [],
+        "family_line": "", "sm_per_tpc": 2,
         "matrix": [], "row_active": [], "off_pos": [],
         "verdict_raw": "", "verdict_state": "", "ss0": "", "ss1": "", "feat_plm": "",
         "plm_open": 0, "plm_unread": 0, "plm_closed": 0, "plm_total": 0,
@@ -197,6 +285,9 @@ def parse_ssdiag(text: str) -> dict:
     }
     if not text:
         return d
+    d["raw"] = text
+    # 若输出带 ANSI 颜色码（例如在真实控制台运行并重定向），解析前先剥离
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
     lines = text.replace("\r\n", "\n").split("\n")
     d["raw_lines"] = len(lines)
     for ln in lines:
@@ -213,6 +304,14 @@ def parse_ssdiag(text: str) -> dict:
     if m:
         d["gpu_id"] = f"{m.group(1).lower()}:{m.group(2).lower()}"
         d["dev"] = m.group(2).lower()
+    # 机器上全部 NVIDIA 显卡的 device ID → 生成 make-usbroot 的 -Family 列表
+    for pm in re.finditer(r"^GPU \d+ PCI:\s*[0-9a-fA-F]{4}:([0-9a-fA-F]{4})", text, re.M):
+        dv = pm.group(1).lower()
+        if dv not in d["all_devs"]:
+            d["all_devs"].append(dv)
+        ft = dev_family(dv)
+        if ft and ft not in d["families"]:
+            d["families"].append(ft)
     m = re.search(r"^GPU \d+ VBIOS:\s*(\S+)", text, re.M)
     if m:
         d["vbios"] = m.group(1)
@@ -233,12 +332,16 @@ def parse_ssdiag(text: str) -> dict:
         gm = re.search(r"EnableGpuFirmware\s*=\s*(\S+)", raw)
         if gm:
             val = gm.group(1).strip()
-            d["gsp_mode"] = "GSP" if val == "1" else ("LEGACY" if val == "0" else val)
-            d["gsp_raw"] = ("GSP 模式（EnableGpuFirmware=1）" if val == "1"
-                            else f"Legacy 模式（EnableGpuFirmware={val}）")
+            if val.lower().startswith("unset") or val == "-":
+                d["gsp_mode"] = "UNSET"
+                d["gsp_raw"] = "未设置 EnableGpuFirmware（按驱动默认）"
+            else:
+                d["gsp_mode"] = "GSP" if val == "1" else ("LEGACY" if val == "0" else val)
+                d["gsp_raw"] = ("GSP 模式（EnableGpuFirmware=1）" if val == "1"
+                                else f"Legacy 模式（EnableGpuFirmware={val}）")
         elif "unset" in raw:
-            d["gsp_mode"] = "LEGACY"
-            d["gsp_raw"] = "Legacy 模式（未设置 EnableGpuFirmware，驱动默认）"
+            d["gsp_mode"] = "UNSET"
+            d["gsp_raw"] = "未设置 EnableGpuFirmware（按驱动默认）"
     m = re.search(r"^GPU \d+ RTD3:\s*(.+)$", text, re.M)
     if m:
         d["rtd3"] = m.group(1).strip()
@@ -248,20 +351,35 @@ def parse_ssdiag(text: str) -> dict:
     m = re.search(r"^GPU \d+ family:\s*(.+)$", text, re.M)
     if m:
         d["family_line"] = m.group(1).strip()
-    # topology
-    m = re.search(r"DIE topology:\s*(\w+)\s*=\s*(\d+) GPC x (\d+) TPC x (\d+) SM", text)
-    if m:
-        d["die"] = m.group(1)
-        d["gpc_n"] = int(m.group(2))
-        d["tpc_n"] = int(m.group(3))
-        d["sm_per_tpc"] = int(m.group(4))
-        d["full_tpc"] = d["gpc_n"] * d["tpc_n"]
-    else:
-        m2 = re.search(r"TPC die:\s*(\w+)", text)
+    # topology：ssdiag 0.9.x 输出 "DIE topology: <DIE> = ..."；Turing 检查段/旧版输出 "TPC die: <DIE> (...)"
+    m = re.search(r"^\s*DIE topology:\s*([A-Za-z0-9_-]+)\s*=", text, re.M)
+    if m and m.group(1).upper() != "UNKNOWN":
+        d["die"] = m.group(1).upper()
+    if not d["die"]:
+        m2 = re.search(r"TPC die:\s*([A-Za-z0-9_-]+)", text)
         if m2:
             d["die"] = m2.group(1)
+    spec = die_spec(d["die"])
+    if spec:
+        d["die"] = (d["die"] or "").upper()
+        d["gpc_n"], d["tpc_n"] = spec["gpc"], spec["tpc"]
+        d["full_tpc"], d["full_sm"] = spec["full_tpc"], spec["full_sm"]
+        d["layout"] = layout_text(spec)
+        d["family"] = spec["family"]
+    else:
+        m3 = re.search(r"DIE topology:[^\n]*?(\d+)\s*GPC\s*(?:x|×)\s*(\d+)\s*TPC\s*x\s*(\d+)\s*SM", text)
+        if m3:
+            d["gpc_n"], d["tpc_n"], d["sm_per_tpc"] = int(m3.group(1)), int(m3.group(2)), int(m3.group(3))
+            d["full_tpc"] = d["gpc_n"] * d["tpc_n"]
+            d["full_sm"] = d["full_tpc"] * 2
+            d["layout"] = f"{d['gpc_n']} GPC × {d['tpc_n']} TPC × {d['sm_per_tpc']} SM"
+        if not d["family"]:
+            d["family"] = dev_family(d["dev"] or "")
+    fam = FAMILIES.get(d["family"] or "")
+    if fam:
+        d["arch"], d["series"] = fam["arch"], fam["series"]
     # matrix rows
-    for m in re.finditer(r"^\s*(GPC\d+)\s+((?:\[[^\]]+\]\s*)+)\s+(\d+)\s*TPC\s*/\s*(\d+)\s*SM", text, re.M):
+    for m in re.finditer(r"^\s*(GPC\d+)\s+((?:\[[^\]]+\]\s*)+)\s+(\d+)\s*TPC\s*/\s*(\d+)\s*SM([^\n]*)$", text, re.M):
         gname = m.group(1)
         cells = [c.strip() for c in re.findall(r"\[([^\]]+)\]", m.group(2))]
         toks = []
@@ -277,13 +395,24 @@ def parse_ssdiag(text: str) -> dict:
                 toks.append("REC")
             else:
                 toks.append("UNK")
-        d["matrix"].append({"name": gname, "cells": toks, "active": int(m.group(3)), "sm": int(m.group(4))})
+        tail = m.group(5) or ""
+        d["matrix"].append({"name": gname, "cells": toks, "active": int(m.group(3)), "sm": int(m.group(4)),
+                            "gpc_disabled": "GPC disabled" in tail, "unmapped": "DEF/CP map n/a" in tail})
     if d["matrix"]:
         for gi, row in enumerate(d["matrix"]):
             for ti, t in enumerate(row["cells"]):
                 if t == "OFF":
-                    d["off"] += 1
-                    d["off_pos"].append(f"{row['name']}.TPC{ti}")
+                    pos = f"{row['name']}.TPC{ti}"
+                    if row.get("unmapped"):
+                        # DEF/CP 映射不可读：只是 OFF 显示，不能当作健康候选
+                        d["unknown_off"] += 1
+                    elif row.get("gpc_disabled"):
+                        # 整 GPC 关闭行：Turing 可用 gpc_unlock = all-off 与 TPC 层配对回收
+                        d["gpc_off"] += 1
+                        d["gpc_off_pos"].append(pos)
+                    else:
+                        d["off"] += 1
+                        d["off_pos"].append(pos)
                 elif t == "DEF":
                     d["def"] += 1
                 elif t == "REC":
@@ -293,7 +422,7 @@ def parse_ssdiag(text: str) -> dict:
         d["active_tpc"] = int(m.group(1))
         d["full_tpc"] = d["full_tpc"] or int(m.group(2))
         d["active_sm"] = int(m.group(3))
-        d["full_sm"] = int(m.group(4))
+        d["full_sm"] = d["full_sm"] or int(m.group(4))
     else:
         d["full_sm"] = d["full_tpc"] * 2
         if d["matrix"]:
@@ -312,13 +441,19 @@ def parse_ssdiag(text: str) -> dict:
             d["verdict_raw"] = vm2.group(0).strip()
     d["unlocked"] = d["verdict_state"].upper() == "UNLOCKED"
     # FEAT block (0x00409650= PLM, 0x00409664= SS0, 0x0040966c= SS1)
-    m = re.search(r"0x0*409664\s*=\s*(0x[0-9a-fA-F]+)", text) or re.search(r"SS0\s+0x[0-9a-fA-F]+=\s*(0x[0-9a-fA-F]+)", text)
+    m = (re.search(r"0x0*409664\s*=\s*(0x[0-9a-fA-F]+)", text)
+         or re.search(r"SS0\s+0x[0-9a-fA-F]+=\s*(0x[0-9a-fA-F]+)", text)
+         or re.search(r"\bSS0=(0x[0-9a-fA-F]+)", text))
     if m:
         d["ss0"] = m.group(1)
-    m = re.search(r"0x0*40966c\s*=\s*(0x[0-9a-fA-F]+)", text) or re.search(r"SS1\s+0x[0-9a-fA-F]+=\s*(0x[0-9a-fA-F]+)", text)
+    m = (re.search(r"0x0*40966c\s*=\s*(0x[0-9a-fA-F]+)", text)
+         or re.search(r"SS1\s+0x[0-9a-fA-F]+=\s*(0x[0-9a-fA-F]+)", text)
+         or re.search(r"\bSS1=(0x[0-9a-fA-F]+)", text))
     if m:
         d["ss1"] = m.group(1)
-    m = re.search(r"0x0*409650\s*=\s*(0x[0-9a-fA-F]+)", text) or re.search(r"FEAT_PLM\s*=\s*(0x[0-9a-fA-F]+)", text)
+    m = (re.search(r"0x0*409650\s*=\s*(0x[0-9a-fA-F]+)", text)
+         or re.search(r"FEAT_PLM\s*=\s*(0x[0-9a-fA-F]+)", text)
+         or re.search(r"\bFEAT_PLM=(0x[0-9a-fA-F]+)", text))
     if m:
         d["feat_plm"] = m.group(1)
     # PLM gates block
@@ -340,6 +475,10 @@ def parse_ssdiag(text: str) -> dict:
     m = re.search(r"EN_SW_OVERRIDE\s+0x[0-9a-f]+=\s*(0x[0-9a-fA-F]+)", text)
     if m and not d["en_sw"]:
         d["en_sw"] = m.group(1)
+    if not d["en_sw"]:
+        m = re.search(r"EN_SW_OVERRIDE\(0x[0-9a-fA-F]+\)=\s*(0x[0-9a-fA-F]+)", text)
+        if m:
+            d["en_sw"] = m.group(1)
     m = re.search(r"CANARY_A/B[^\n]*=\s*(\S+)/(\S+)\s*->\s*(\w+)", text)
     if m:
         d["canary"] = m.group(3)
@@ -355,7 +494,7 @@ def parse_ssdiag(text: str) -> dict:
             vf["ss"] = m.group(1)
         elif lab.startswith("PLM gates"):
             vf["plm"] = m.group(1)
-        elif lab.startswith("TPC reverse shadow"):
+        elif lab.startswith("TPC reverse shadow") or lab.startswith("TPC scan"):
             vf["tpc"] = m.group(1)
         elif lab.startswith("ReBAR"):
             vf["rebar"] = m.group(1)
@@ -375,6 +514,19 @@ def parse_ssdiag(text: str) -> dict:
     return d
 
 
+def _unlock_steps(turing):
+    """部署步骤文案（Turing 需要 GSP；RTX 30/40 不需要强制 GSP）。"""
+    if turing:
+        reg = "  ② 显卡注册表设为 GSP 模式、关闭 RTD3 与快速启动（防止掉锁）；\n"
+    else:
+        reg = "  ② 显卡注册表关闭 RTD3 与快速启动（30/40 系无需强制 GSP，驱动模式保持原样）；\n"
+    return ("点击“开始开核”将执行：\n"
+            "  ① 在空闲磁盘空间新建 2.5 GB FAT32 分区 NVUEFI，写入由本机驱动固件生成的解锁器（含 GTX 16 / RTX 20 / 30 / 40 全家族载荷，同一分区可通用）；\n"
+            + reg +
+            "  ③ 添加固件启动项 NVUEFI-Unlocker 并置顶 —— 以后每次开机自动解锁（5 秒倒计时，按任意键可跳过）。\n"
+            "完成后需要重启电脑一次。")
+
+
 def classify(d: dict):
     """Return (kind, title, detail, color_key). kind in err/can/done/no."""
     if d.get("driver_failed"):
@@ -385,67 +537,145 @@ def classify(d: dict):
     if not d.get("gpu_name") and not d.get("matrix"):
         return ("err", "未检测到可读取的 NVIDIA 显卡",
                 "ssdiag 没有返回显卡与核心信息。请确认显卡驱动已安装、且工具以管理员身份运行。", "err")
-    die = d.get("die", "")
-    if die and die not in SUPPORTED_DIES:
-        return ("no", f"此显卡不在支持范围（{die}）",
-                f"检测到芯片 {die}。本工具当前只支持 Turing RTX 20 系（TU102 / TU104 / TU106）。", "no")
-    full = d.get("full_tpc") or 0
+    die = d.get("die", "") or ""
+    spec = die_spec(die)
+    fam_tok = spec["family"] if spec else dev_family(d.get("dev") or "")
+    fam = FAMILIES.get(fam_tok or "")
+    name = short_gpu(d.get("gpu_name") or "") or "此显卡"
+    if not spec or not fam:
+        return ("no", f"此显卡不在支持范围（{die or name}）",
+                f"检测到 {name}（芯片 {die or '未知'}）。\n本工具支持 {SUPPORTED_SERIES_TEXT}；\n"
+                f"Pascal 及更早、GA100、RTX 50 系（Blackwell）不在支持范围。", "no")
+    if not (d.get("matrix") or d.get("active_tpc")):
+        return ("no", "未能读取核心矩阵",
+                f"识别到芯片 {die}，但 ssdiag 没有返回 GPC/TPC 矩阵与活动核心数。\n"
+                "请确认以管理员身份运行、未被安全软件拦截探针驱动；必要时重启后再试。", "no")
+    full = d.get("full_tpc") or spec["full_tpc"]
     act = d.get("active_tpc") or 0
-    off = d.get("off") or 0
-    deff = d.get("def") or 0
-    unl = d.get("unlocked")
     sm = d.get("active_sm") or act * 2
     fsm = d.get("full_sm") or full * 2
+    off = d.get("off") or 0
+    gpc_off = d.get("gpc_off") or 0
+    deff = d.get("def") or 0
+    unl = bool(d.get("unlocked"))
+    series, arch_cn, label = fam["series"], fam["arch_cn"], fam["label"]
+    turing = fam["tpc_unlock"]
+    reclaim = (off + gpc_off) if turing else 0
+    pos = list(d.get("off_pos") or []) + (list(d.get("gpc_off_pos") or []) if turing else [])
+    steps = _unlock_steps(turing)
+
     if full and act >= full and unl:
-        return ("done", f"已开核 · 满血（{act}/{full} TPC = {sm}/{fsm} SM）",
-                "所有核心均已激活，SS / Quadro 特性覆盖生效，金丝雀完整。"
+        det = ("所有核心均已激活，SS / Quadro 特性覆盖生效。\n"
+               "本机每次开机都会由固件自动重新解锁（5 秒倒计时画面）；睡眠请避免使用，关机/重启均会重新自动解锁。") if turing else \
+              (f"当前已满 die（{act}/{full} TPC = {sm}/{fsm} SM），SS / Quadro 特性覆盖已生效。\n"
+               "本机每次开机都会由固件自动重新解锁（5 秒倒计时画面）；睡眠请避免使用，关机/重启均会重新自动解锁。")
+        return ("done", f"已开核 · 满血（{act}/{full} TPC = {sm}/{fsm} SM）", det, "done")
+
+    if turing:
+        if reclaim > 0:
+            pct = int(round(reclaim * 2 * 100.0 / max(1, sm)))
+            pos_txt = "、".join(pos)
+            gpc_note = ""
+            if gpc_off > 0:
+                gpc_note = (f"\n其中 {gpc_off} 个位于整组关闭的 GPC 行（{'、'.join(d.get('gpc_off_pos') or [])}）："
+                            "会同时应用 gpc_unlock = all-off 与 tpc_unlock = all-off 两段式回收整组 GPC。")
+            if not unl:
+                return ("can", f"可以开核 —— 可回收 {reclaim} 个 TPC（+{reclaim * 2} SM）",
+                        f"检测到 {reclaim} 个被熔丝关闭、但没有缺陷标记的健康 TPC：{pos_txt}。{gpc_note}\n"
+                        f"当前 {act}/{full} TPC = {sm}/{fsm} SM；开核后预计达到 {full} TPC / {fsm} SM（约 +{pct}% 算力），并解锁 SS 速率 / Quadro 特性。\n\n"
+                        + steps, "can")
+            return ("can", f"已解锁特性，仍有 {reclaim} 个 TPC 可回收",
+                    f"SS / Quadro 覆盖已生效，但 {pos_txt} 仍被关闭。{gpc_note}\n"
+                    f"执行开核会补上 TPC 阶段：{act} → {full} TPC（{sm} → {fsm} SM）。完成后需重启一次。\n\n" + steps, "can")
+        # Turing，但没有健康 OFF 可回收
+        if unl:
+            extra = (f"关闭的 {deff} 个 TPC 带缺陷 / 保护标记（[DEF]），强行开启有风险，本工具不会触碰。"
+                     if deff else "当前没有可回收的健康 TPC。")
+            return ("done", f"已解锁 · 特性生效（{act}/{full} TPC = {sm}/{fsm} SM）",
+                    f"SS / Quadro 特性覆盖已生效；{extra}\n"
+                    "本机每次开机都会由固件自动重新解锁（5 秒倒计时画面）。", "done")
+        extra = (f"（关闭的 {deff} 个 TPC 带缺陷 / 保护标记 [DEF]，本工具不会触碰它们）"
+                 if deff else "（未检测到健康 OFF 位置）")
+        return ("can", "可以开核 —— 解锁 SS / Quadro 特性（核心数不变）",
+                f"当前 {act}/{full} TPC = {sm}/{fsm} SM，没有可回收的健康 TPC {extra}。\n"
+                f"开核会解锁 SS 速率 / Quadro 特性（Tensor 等性能路径），核心数保持 {act}/{full} TPC。\n\n" + steps, "can")
+
+    # ---- RTX 30（Ampere GA10x）/ RTX 40（Ada）：默认固件路线只解锁 SS / Quadro 特性，不回收 TPC
+    cuts = off + gpc_off + d.get("rec", 0)
+    tpc_note = ""
+    if cuts > 0:
+        tpc_note = (f"\n矩阵中检测到 {off + gpc_off} 个关闭的 TPC、{d.get('rec', 0)} 个 [REC]；"
+                    f"{series} 系默认固件路线不回收 TPC 核心，核心数保持 {act}/{full} TPC = {sm}/{fsm} SM。")
+    elif deff > 0:
+        tpc_note = (f"\n矩阵中检测到 {deff} 个带缺陷 / 保护标记的 TPC（[DEF]，不可开启）；"
+                    f"{series} 系默认固件路线不回收 TPC 核心，核心数保持 {act}/{full} TPC = {sm}/{fsm} SM。")
+    if unl:
+        return ("done", f"已解锁 · 特性生效（{act}/{full} TPC = {sm}/{fsm} SM）",
+                f"{label}：SS / Quadro 特性覆盖已生效（Tensor 等性能路径解锁）。{tpc_note}\n"
                 "本机每次开机都会由固件自动重新解锁（5 秒倒计时画面）；睡眠请避免使用，关机/重启均会重新自动解锁。", "done")
-    if (not unl) and off > 0:
-        pct = int(round(off * 2 * 100.0 / max(1, sm)))
-        return ("can", f"可以开核 —— 可回收 {off} 个 TPC（+{off * 2} SM）",
-                f"检测到 {off} 个被熔丝关闭、但没有任何缺陷标记的健康 TPC：{'、'.join(d['off_pos'])}。\n"
-                f"当前 {act}/{full} TPC = {sm}/{fsm} SM；开核后预计达到 {full} TPC / {fsm} SM（约 +{pct}% 算力），并解锁 SS 速率 / Quadro 特性。\n\n"
-                "点击“开始开核”将执行：\n"
-                "  ① 在空闲磁盘空间新建 2.5 GB FAT32 分区 NVUEFI，写入由本机驱动固件生成的解锁器；\n"
-                "  ② 显卡注册表设为 GSP 模式、关闭 RTD3 与快速启动（防止掉锁）；\n"
-                "  ③ 添加固件启动项 NVUEFI-Unlocker 并置顶 —— 以后每次开机自动解锁（5 秒倒计时，按任意键可跳过）。\n"
-                "完成后需要重启电脑一次。", "can")
-    if unl and off > 0:
-        return ("can", f"已解锁特性，仍有 {off} 个 TPC 可回收",
-                f"SS / Quadro 覆盖已生效，但 {('、'.join(d['off_pos']))} 仍被关闭。\n"
-                f"执行开核会补上 TPC 阶段：{act} → {full} TPC（{sm} → {fsm} SM）。完成后需重启一次。", "can")
-    if deff > 0 and act < full:
-        return ("no", f"无法开核 —— 关闭的核心是缺陷位（[DEF] × {deff}）",
-                f"当前 {act}/{full} TPC。被关闭的核心带缺陷 / 保护标记，强行开启会出现 CUDA 错误、驱动崩溃等风险，本工具不会触碰这些位置。", "no")
-    if act >= full:
-        return ("no", "满 die，没有可回收的核心",
-                f"本卡 {act}/{full} TPC 已全部启用；若尚未解锁特性（VERDICT={d.get('verdict_state')}），可尝试开核写入 SS 覆盖。", "no")
-    return ("no", "未发现可回收的核心", f"当前 {act}/{full} TPC，未检测到可解锁的健康 OFF 位置。", "no")
+    return ("can", f"可以开核 —— 解锁 SS / Quadro 特性（{series} {arch_cn}）",
+            f"{label}：解锁 SS 速率 / Quadro 特性（Tensor 等性能路径），当前 VERDICT={d.get('verdict_state') or 'NOT_UNLOCKED'}。{tpc_note}\n\n"
+            + steps, "can")
 
 
 # --------------------------------------------------- performance position ---
-# 参考卡：Turing 世代消费级显卡（名称, CUDA 核心数, SM 数）。按同架构 CUDA 数线性换算。
-TURING_REFS = [
-    ("TITAN RTX", 4608, 72),
-    ("RTX 2080 Ti", 4352, 68),
-    ("RTX 2080 SUPER", 3072, 48),
-    ("RTX 2080", 2944, 46),
-    ("RTX 2070 SUPER", 2560, 40),
-    ("RTX 2070", 2304, 36),
-    ("RTX 2060 SUPER", 2176, 34),
-    ("RTX 2060", 1920, 30),
-    ("GTX 1660 Ti", 1536, 24),
-    ("GTX 1660 SUPER", 1408, 22),
-    ("GTX 1650 SUPER", 1280, 20),
-    ("GTX 1650", 896, 14),
-]
+# 参考卡（名称, CUDA 核心数, SM 数）：同一架构内按 CUDA 数线性换算。
+# 每 SM CUDA：Turing 64；Ampere GA10x / Ada 128。
+PERF_REFS = {
+    "turing": [
+        ("TITAN RTX", 4608, 72),
+        ("RTX 2080 Ti", 4352, 68),
+        ("RTX 2080 SUPER", 3072, 48),
+        ("RTX 2080", 2944, 46),
+        ("RTX 2070 SUPER", 2560, 40),
+        ("RTX 2070", 2304, 36),
+        ("RTX 2060 SUPER", 2176, 34),
+        ("RTX 2060", 1920, 30),
+        ("GTX 1660 Ti", 1536, 24),
+        ("GTX 1660 SUPER", 1408, 22),
+        ("GTX 1660", 1408, 22),
+        ("GTX 1650 SUPER", 1280, 20),
+        ("GTX 1650", 896, 14),
+    ],
+    "ampere": [
+        ("RTX 3050 Laptop", 2048, 16),
+        ("RTX 3050 6GB", 2304, 18),
+        ("RTX 3050 8GB", 2560, 20),
+        ("RTX 3060", 3584, 28),
+        ("RTX 3060 Laptop", 3840, 30),
+        ("RTX 3060 Ti", 4864, 38),
+        ("RTX 3070 Laptop", 5120, 40),
+        ("RTX 3070", 5888, 46),
+        ("RTX 3070 Ti", 6144, 48),
+        ("RTX 3080 Ti Laptop", 7424, 58),
+        ("RTX 3080", 8704, 68),
+        ("RTX 3080 12GB", 8960, 70),
+        ("RTX 3080 Ti", 10240, 80),
+        ("RTX 3090", 10496, 82),
+        ("RTX 3090 Ti", 10752, 84),
+    ],
+    "ada": [
+        ("RTX 4050 Laptop", 2560, 20),
+        ("RTX 4060", 3072, 24),
+        ("RTX 4060 Ti", 4352, 34),
+        ("RTX 4070 Laptop", 4608, 36),
+        ("RTX 4070", 5888, 46),
+        ("RTX 4070 SUPER", 7168, 56),
+        ("RTX 4080 Laptop", 7424, 58),
+        ("RTX 4070 Ti", 7680, 60),
+        ("RTX 4070 Ti SUPER", 8448, 66),
+        ("RTX 4080", 9728, 76),
+        ("RTX 4080 SUPER", 10240, 80),
+        ("RTX 4090", 16384, 128),
+    ],
+}
 
 
-def _equiv_for_cuda(cuda: int):
+def _equiv_for_cuda(cuda: int, refs):
     """返回 (等效参考卡名, 参考卡 CUDA 数, 百分比)。选“不小于当前 CUDA 的最小参考卡”，百分比落在 1~100。"""
-    if cuda <= 0:
+    if cuda <= 0 or not refs:
         return ("", 0, 0)
-    asc = sorted(TURING_REFS, key=lambda x: x[1])
+    asc = sorted(refs, key=lambda x: x[1])
     pick = asc[-1]
     for ref in asc:
         if ref[1] >= cuda:
@@ -458,48 +688,53 @@ def _equiv_for_cuda(cuda: int):
     return (name, rc, pct)
 
 
-def _factory_ref(gpu_name: str):
+def _factory_ref(gpu_name: str, refs):
     """从出厂型号名里找出参考卡（用于计算“相比出厂提升”）。返回 (名称, CUDA)。"""
     up = (gpu_name or "").upper()
     if not up:
         return ("", 0)
     # 先匹配较长的名字（RTX 2070 SUPER 优先于 RTX 2070）
-    best = ("", 0)
-    for name, cuda, _sm in sorted(TURING_REFS, key=lambda x: -len(x[0])):
+    for name, cuda, _sm in sorted(refs, key=lambda x: -len(x[0])):
         if name.upper() in up:
             return (name, cuda)
-    return best
+    return ("", 0)
 
 
 def perf_position(d: dict):
-    """根据当前激活的核心数估算性能定位。返回 dict（ok=False 表示数据不足）。"""
+    """根据当前激活的核心数估算性能定位（同架构内按 CUDA 数线性换算）。返回 dict。"""
     sm = int(d.get("active_sm") or 0)
     fsm = int(d.get("full_sm") or 0)
     die = (d.get("die") or "").upper()
-    if die and die not in SUPPORTED_DIES:
-        # 非 Turing 芯片每 SM 的 CUDA 数不同（如 Ampere 128/SM），不能套用 64 CUDA 换算
-        return {"ok": False, "why": f"芯片 {die} 不在支持范围，仅对 RTX 20 系（TU102/104/106）估算"}
+    fam_tok = family_of_scan(d)
+    fam = FAMILIES.get(fam_tok or "")
+    spec = die_spec(die)
+    if not fam or not spec:
+        return {"ok": False, "why": f"芯片 {die or '未知'} 不在支持范围（支持 GTX 16 / RTX 20 / 30 / 40 系列）"}
     if sm <= 0:
         return {"ok": False}
-    cuda = sm * 64  # Turing TU10x：每 SM 64 CUDA
-    equiv, eq_cuda, pct = _equiv_for_cuda(cuda)
-    fac_name, fac_cuda = _factory_ref(d.get("gpu_name") or "")
+    cps = fam["cuda_per_sm"]       # 每 SM 的 CUDA 数：Turing 64，Ampere/Ada 128
+    refs = PERF_REFS.get(fam["arch"], [])
+    cuda = sm * cps
+    equiv, eq_cuda, pct = _equiv_for_cuda(cuda, refs)
+    fac_name, fac_cuda = _factory_ref(d.get("gpu_name") or "", refs)
     delta = None
     if fac_cuda:
-        delta = int(round((cuda - fac_cuda) * 100.0 / fac_cuda))
+        dd = int(round((cuda - fac_cuda) * 100.0 / fac_cuda))
+        delta = dd if abs(dd) >= 3 else None   # ±3% 以内视为同档（显存容量/微调型号）
     filled = int(round(sm * 100.0 / fsm)) if fsm else 0
-    fac_sm = fac_cuda // 64 if fac_cuda else 0
-    pre_filled = int(round(fac_cuda * 100.0 / (fsm * 64))) if (fac_cuda and fsm) else filled
+    fac_sm = fac_cuda // cps if fac_cuda else 0
+    pre_filled = int(round(fac_cuda * 100.0 / (fsm * cps))) if (fac_cuda and fsm) else filled
     gain_equiv, gain_pct = "", 0
-    if fsm and sm < fsm:
-        gcuda = fsm * 64
-        gain_equiv, _gc, _gp = _equiv_for_cuda(gcuda)
+    if fam["tpc_unlock"] and fsm and sm < fsm:
+        gcuda = fsm * cps
+        gain_equiv, _gc, _gp = _equiv_for_cuda(gcuda, refs)
         gain_pct = int(round((gcuda - cuda) * 100.0 / cuda))
     return {
         "ok": True, "cuda": cuda, "sm": sm, "sm_full": fsm, "die": d.get("die") or "",
         "equiv": equiv, "equiv_cuda": eq_cuda, "pct": pct, "filled": filled,
         "factory": fac_name, "delta": delta, "fac_sm": fac_sm, "pre_filled": pre_filled,
-        "gain_equiv": gain_equiv, "gain_pct": gain_pct,
+        "gain_equiv": gain_equiv, "gain_pct": gain_pct, "cuda_per_sm": cps,
+        "arch_cn": fam["arch_cn"], "series": fam["series"], "tpc_unlock": fam["tpc_unlock"],
         "unlocked": bool(d.get("unlocked")), "full": bool(fsm and sm >= fsm),
     }
 
@@ -530,7 +765,8 @@ def verify_summary(d):
     if v.get("plm"):
         segs.append(("PLM 门", "ok" if v["plm"] == "PASS" else "bad"))
     if v.get("tpc"):
-        segs.append(("TPC 影子", "ok" if v["tpc"] == "PASS" else "bad"))
+        turing_v = bool((FAMILIES.get(d.get("family") or "") or {}).get("tpc_unlock"))
+        segs.append(("TPC 影子" if turing_v else "TPC 扫描", "ok" if v["tpc"] == "PASS" else "bad"))
     if v.get("rebar"):
         segs.append(("ReBAR", "ok" if v["rebar"] == "PASS" else "warn"))
     if d.get("gr_sum"):
@@ -884,10 +1120,15 @@ class DeployWorker(QThread):
     sig_done = Signal(object)
     sig_err = Signal(str)
 
-    def __init__(self, dev, tpc_unlock=True, auto_run=5):
+    def __init__(self, dev, tpc_unlock=True, auto_run=5, gpc_unlock=False, family="tu10x", families=None):
         super().__init__()
         self.dev = dev
-        self.tpc_unlock = tpc_unlock
+        self.family = family or ""
+        self.families = list(families or [])
+        self.tpc_unlock = bool(tpc_unlock)
+        self.gpc_unlock = bool(gpc_unlock)
+        # Turing（RTX 20 / GTX 16）需要 Windows GSP 前置；RTX 30 / 40 无需强制
+        self.gsp = self.family in ("tu10x", "tu11x")
         self.auto_run = auto_run
 
     def log(self, s):
@@ -941,7 +1182,10 @@ class DeployWorker(QThread):
             jp = build / junk
             if jp.exists():
                 shutil.rmtree(jp, ignore_errors=True)
-        args = ["-Family", "tu10x", "-NoInstallPrompt", "-AutoRun", str(self.auto_run), "-ChainTarget", "windows"]
+        # 始终生成全家族载荷（tu10x + tu11x + ga102 + ad102）：同一 NVUEFI 分区可在
+        # GTX 16 / RTX 20 / 30 / 40 任意一张卡上使用，loader 按卡的家族自动选择资产。
+        self.log("    -Family all：生成 GTX 16 / RTX 20 / RTX 30 / RTX 40 全家族载荷（loader 按显卡家族自动选择）")
+        args = ["-Family", "all", "-NoInstallPrompt", "-AutoRun", str(self.auto_run), "-ChainTarget", "windows"]
         try:
             rc, out, err = run_ps_file(build / "make-usbroot.ps1", args, cwd=build, timeout=1200)
         except subprocess.TimeoutExpired:
@@ -952,7 +1196,7 @@ class DeployWorker(QThread):
             raise RuntimeError("make-usbroot.ps1 未生成 usbroot 载荷（退出码 %s）。\n%s" % (rc, tail))
         self.log("    usbroot 生成完成：" + ", ".join(sorted(p.name for p in usbroot.iterdir() if p.is_file())[:8]) + " ...")
 
-        # ---- 3. tx.ini tweaks: tpc_unlock + keep auto-run
+        # ---- 3. tx.ini tweaks: tpc_unlock / gpc_unlock（仅 Turing）+ keep auto-run
         tx = usbroot / "tx.ini"
         txt = tx.read_text(encoding="utf-8-sig", errors="replace")
         lines = [l for l in txt.splitlines()]
@@ -960,6 +1204,9 @@ class DeployWorker(QThread):
             lines.append(f"i_know_what_i_am_doing = {self.auto_run}")
         if not any(l.strip().lower().startswith("chain_target") for l in lines):
             lines.append(r"chain_target = \EFI\Microsoft\Boot\bootmgfw.efi")
+        # tpc_unlock / gpc_unlock 仅 Turing 支持（上游 tx-ini：GA102 拒绝 all-off，Ada 只走系统内 OVR 路线）
+        if self.gpc_unlock and not any(l.strip().lower().startswith("gpc_unlock") for l in lines):
+            lines.append("gpc_unlock = all-off")
         if self.tpc_unlock and not any(l.strip().lower().startswith("tpc_unlock") for l in lines):
             lines.append("tpc_unlock = all-off")
         tx.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
@@ -967,8 +1214,13 @@ class DeployWorker(QThread):
         for need in ("EFI/BOOT/BOOTX64.EFI", "tx.ini"):
             if not (usbroot / need).is_file():
                 raise RuntimeError(f"usbroot 缺少必要文件：{need}")
-        if self.tpc_unlock and not list(usbroot.glob("v67-tu10x-four-plm.bin")):
-            raise RuntimeError("usbroot 缺少 all-gates 载荷 v67-tu10x-four-plm.bin，无法执行 TPC 解锁。")
+        if self.tpc_unlock:
+            payload = "v67-tu11x-four-plm.bin" if self.family == "tu11x" else "v67-tu10x-four-plm.bin"
+            if not (usbroot / payload).is_file():
+                raise RuntimeError(f"usbroot 缺少 Turing all-gates 载荷 {payload}，无法执行 TPC 解锁。")
+            self.log(f"    TPC 回收载荷就绪：{payload}（tpc_unlock = all-off" + ("，gpc_unlock = all-off" if self.gpc_unlock else "") + "）")
+        else:
+            self.log("    该系列（RTX 30 / 40）由默认固件载荷只解锁 SS / Quadro 特性；不写入 tpc_unlock（TPC 回收不在默认路线内）。")
 
         # ---- 4. copy to stick
         self.log(f"▶ [3/5] 复制解锁器文件到 {letter} ...")
@@ -987,16 +1239,17 @@ class DeployWorker(QThread):
         self.log(f"    已复制 {count} 个文件。")
 
         # ---- 5. registry
-        self.log("▶ [4/5] 写入驱动注册表（GSP 模式 + 关闭 RTD3 + 关闭快速启动）...")
+        self.log("▶ [4/5] 写入驱动注册表（" + ("GSP 模式 + " if self.gsp else "") + "关闭 RTD3 + 关闭快速启动）...")
         sub = find_gpu_class_key(self.dev)
         if not sub:
             raise RuntimeError(f"未在注册表找到显卡类键（VEN_10DE&DEV_{self.dev.upper()}）。")
         class_key = CLS_PATH + "\\" + sub
         orig = {
-            "EnableGpuFirmware": reg_get(class_key, "EnableGpuFirmware"),
             "EnableRuntimePowerManagement": reg_get(class_key, "EnableRuntimePowerManagement"),
             "HiberbootEnabled": reg_get(PWR_PATH, "HiberbootEnabled"),
         }
+        if self.gsp:
+            orig["EnableGpuFirmware"] = reg_get(class_key, "EnableGpuFirmware")
         prev = load_state() or {}
         prev_reg = (prev.get("reg") or {})
         if prev_reg.get("subkey") == sub and prev_reg.get("orig"):
@@ -1005,12 +1258,14 @@ class DeployWorker(QThread):
                     orig[kk] = prev_reg["orig"][kk]
         if (prev.get("stick") or {}).get("created_by_tool"):
             stick_created = True
-        reg_set_dword(class_key, "EnableGpuFirmware", 1)
+        if self.gsp:
+            reg_set_dword(class_key, "EnableGpuFirmware", 1)
         reg_set_dword(class_key, "EnableRuntimePowerManagement", 0)
         reg_set_dword(PWR_PATH, "HiberbootEnabled", 0)
-        if reg_get(class_key, "EnableGpuFirmware") != 1 or reg_get(class_key, "EnableRuntimePowerManagement") != 0:
+        if (self.gsp and reg_get(class_key, "EnableGpuFirmware") != 1) or reg_get(class_key, "EnableRuntimePowerManagement") != 0:
             raise RuntimeError("注册表写入校验失败。")
-        self.log(f"    键 {sub}: EnableGpuFirmware=1, EnableRuntimePowerManagement=0, HiberbootEnabled=0（原值已备份）")
+        self.log(f"    键 {sub}: " + ("EnableGpuFirmware=1, " if self.gsp else "EnableGpuFirmware 保持原样, ")
+                 + "EnableRuntimePowerManagement=0, HiberbootEnabled=0（原值已备份）")
 
         # ---- 6. firmware entry
         self.log("▶ [5/5] 注册固件启动项 NVUEFI-Unlocker 并置顶 ...")
@@ -1043,7 +1298,9 @@ class DeployWorker(QThread):
             "reg": {"subkey": sub, "orig": orig},
             "fw_entry_guid": guid,
             "auto_run": self.auto_run,
+            "family": self.family,
             "tpc_unlock": self.tpc_unlock,
+            "gpc_unlock": self.gpc_unlock,
         }
         save_state(st)
         self.log("✔ 部署完成。")
@@ -1115,7 +1372,7 @@ class RevertWorker(QThread):
                     reg_delete_value(PWR_PATH, "HiberbootEnabled")
                 else:
                     reg_set_dword(PWR_PATH, "HiberbootEnabled", o)
-            self.log(f"    已恢复注册表键 {sub}（EnableGpuFirmware / EnableRuntimePowerManagement / HiberbootEnabled）")
+            self.log(f"    已恢复注册表键 {sub}（" + " / ".join(orig.keys()) + "）")
             summary.append("注册表已恢复")
         else:
             # fallback: strip our signature values from any NVIDIA class key
@@ -1341,6 +1598,9 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(22, 10, 22, 8)
         outer.setSpacing(8)
 
+        self._outer = outer
+        self._outer.setSpacing(8)
+
         # header (图标 + 标题 + 计时 + 状态徽章)
         h = QHBoxLayout()
         h.setSpacing(10)
@@ -1357,7 +1617,7 @@ class MainWindow(QMainWindow):
         left.setSpacing(1)
         t = QLabel(APP_NAME, objectName="title")
         left.addWidget(t)
-        self.lbl_sub = QLabel("Turing RTX 20 系 · 核心检查 / 开核 / 还原", objectName="subtitle")
+        self.lbl_sub = QLabel("支持 GTX 16 · RTX 20 / 30 / 40 系列 · 核心检查 / 开核 / 还原", objectName="subtitle")
         left.addWidget(self.lbl_sub)
         h.addLayout(left)
         h.addStretch(1)
@@ -1411,7 +1671,7 @@ class MainWindow(QMainWindow):
         cards = QHBoxLayout()
         cards.setSpacing(10)
         self.card_tpc = self._mk_card("已激活 TPC", "-- / --", "每 TPC = 2 SM")
-        self.card_sm = self._mk_card("已激活 SM / CUDA 核心", "-- / --", "Turing 每 SM = 64 CUDA")
+        self.card_sm = self._mk_card("已激活 SM / CUDA 核心", "-- / --", "Turing 64 CUDA/SM · Ampere/Ada 128 CUDA/SM")
         self.card_plm = self._mk_card("PLM 门", "--", "读取 8 个 PLM 门状态")
         self.card_ver = self._mk_card("解锁判定（FEAT 覆盖）", "--", "SS / Quadro 覆盖状态")
         for c in (self.card_tpc, self.card_sm, self.card_plm, self.card_ver):
@@ -1561,6 +1821,7 @@ class MainWindow(QMainWindow):
         """顶部性能定位横幅：主句 + 数据行 + 估算口径说明。"""
         p = d.get("perf") if d else None
         base = "QFrame#perfcard { background:#111c30; border:1px solid #1e2d47; border-radius:12px; }"
+        default_sub = "同架构按 CUDA 数线性估算，实际受核心频率与显存带宽影响"
         if p and p.get("why"):
             self.perf_main.setText("性能定位不适用")
             self.perf_data.setText("")
@@ -1593,7 +1854,7 @@ class MainWindow(QMainWindow):
         elif p.get("delta") is not None and p["delta"] > 0:
             gain = f" · 相比出厂 {p['factory']} 约 +{p['delta']}%"
         self.perf_data.setText(head + gain)
-        self.perf_sub.setText("同架构按 CUDA 数线性估算，实际受核心频率与显存带宽影响")
+        self.perf_sub.setText(f"{p.get('arch_cn', '')} 架构 · 每 SM {p.get('cuda_per_sm', 64)} CUDA · {default_sub}")
         if kind == "done":
             self.perf_card.setStyleSheet("QFrame#perfcard { background:#0f2b1c; border:1px solid #22c55e; border-radius:12px; }")
             self.perf_pct.setStyleSheet("color:#4ade80;")
@@ -1628,7 +1889,20 @@ class MainWindow(QMainWindow):
                 w.setParent(None)
                 w.deleteLater()
 
+    def _set_dense(self, dense):
+        """矩阵行很多（如 AD102 12 行）时收紧外层间距，保证 1080p 一屏仍无滚动条。"""
+        try:
+            if dense:
+                self._outer.setSpacing(5)
+                self._outer.setContentsMargins(22, 6, 22, 6)
+            else:
+                self._outer.setSpacing(8)
+                self._outer.setContentsMargins(22, 10, 22, 8)
+        except Exception:
+            pass
+
     def _render_matrix_placeholder(self):
+        self._set_dense(False)
         self._clear_grid()
         for c in range(4):
             h = QLabel(f"TPC{c}")
@@ -1662,7 +1936,12 @@ class MainWindow(QMainWindow):
             self.lbl_matrix_note.setText("未读到核心矩阵")
             return
         self._clear_grid()
+        nrows = len(d["matrix"])
         nmax = max(len(r["cells"]) for r in d["matrix"])
+        # GPC 行多（如 GA102 7 行、AD102 12 行）时压缩单元格高度，保证 1080p 一屏仍无滚动条
+        cell_h = 30 if nrows <= 6 else (25 if nrows <= 8 else (22 if nrows <= 9 else 18))
+        self.grid.setVerticalSpacing(2 if nrows > 9 else (4 if nrows > 6 else 5))
+        self._set_dense(nrows > 9)
         for c in range(nmax):
             h = QLabel(f"TPC{c}")
             h.setAlignment(Qt.AlignCenter)
@@ -1676,12 +1955,24 @@ class MainWindow(QMainWindow):
             rl = QLabel(r["name"], objectName="rowtag")
             self.grid.addWidget(rl, gi + 1, 0)
             for ci in range(nmax):
-                tok = r["cells"][ci] if ci < len(r["cells"]) else "UNK"
+                if ci >= len(r["cells"]):
+                    # 混合宽度 die（如 AD103 的 GPC3 只有 4 个 TPC）：不存在的列留空占位
+                    blank = QLabel("")
+                    blank.setFixedHeight(cell_h)
+                    self.grid.addWidget(blank, gi + 1, ci + 1)
+                    continue
+                tok = r["cells"][ci]
                 cell = QLabel(CELL_TEXT.get(tok, "??"), objectName="cell")
                 cell.setAlignment(Qt.AlignCenter)
-                cell.setMinimumSize(96, 30)
+                cell.setFixedHeight(cell_h)
+                cell.setMinimumWidth(96 if nmax <= 4 else 80)
                 cell.setStyleSheet(CELL_STYLES.get(tok, CELL_STYLES["UNK"]) + "border-radius:7px;")
-                cell.setToolTip(f"{r['name']}.TPC{ci} · {CELL_TIP.get(tok, '')}")
+                tip = f"{r['name']}.TPC{ci} · {CELL_TIP.get(tok, '')}"
+                if r.get("gpc_disabled"):
+                    tip = f"{r['name']}.TPC{ci} · 整组 GPC 关闭（GPC disabled）"
+                elif r.get("unmapped"):
+                    tip = f"{r['name']}.TPC{ci} · DEF/CP 映射不可读（无法判定是否健康）"
+                cell.setToolTip(tip)
                 self.grid.addWidget(cell, gi + 1, ci + 1)
             cnt = QLabel(f"{r['active']} / {len(r['cells'])} TPC", objectName="rowtag")
             cnt.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -1690,8 +1981,9 @@ class MainWindow(QMainWindow):
         self.grid.setColumnStretch(0, 0)
         for c in range(1, nmax + 1):
             self.grid.setColumnStretch(c, 1)
+        lay = d.get("layout") or f"{d.get('gpc_n', '?')} GPC × {d.get('tpc_n', '?')} TPC × 2 SM"
         self.lbl_matrix_note.setText(
-            f"芯片 {d.get('die', '?')} · 满 die {d.get('gpc_n', '?')} GPC × {d.get('tpc_n', '?')} TPC = {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM")
+            f"芯片 {d.get('die', '?')} · 满 die {lay} = {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM")
 
     # ---------- helpers
     def logline(self, s, ts=True):
@@ -1794,12 +2086,18 @@ class MainWindow(QMainWindow):
                     ap(f"  开核后预计约等于 {p['gain_equiv']}（约 +{p['gain_pct']}%）")
                 ap("  说明：同架构按 CUDA 数线性估算，实际受核心频率与显存带宽影响")
                 ap("")
-            ap(f"[核心矩阵] 芯片 {d.get('die') or '?'} · 满 die {d.get('gpc_n', '?')} GPC × {d.get('tpc_n', '?')} TPC × {d.get('sm_per_tpc', 2)} SM")
+            ap(f"[核心矩阵] 芯片 {d.get('die') or '?'} · 满 die {d.get('layout') or '?'} = {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM")
             if d.get("matrix"):
                 nmax = max(len(r["cells"]) for r in d["matrix"])
                 ap("          " + " ".join(f"TPC{i:<2}" for i in range(nmax)) + "  激活")
                 for r in d["matrix"]:
-                    cells = " ".join(f"[{CELL_TEXT.get(r['cells'][i] if i < len(r['cells']) else 'UNK', '??'):^4}]" for i in range(nmax))
+                    parts = []
+                    for i in range(nmax):
+                        if i < len(r["cells"]):
+                            parts.append(f"[{CELL_TEXT.get(r['cells'][i], '??'):^4}]")
+                        else:
+                            parts.append("     ")
+                    cells = " ".join(parts)
                     ap(f"  {r['name']}  {cells}   {r['active']}/{len(r['cells'])} TPC")
             ap(f"  total: {d.get('active_tpc')}/{d.get('full_tpc')} TPC = {d.get('active_sm')}/{d.get('full_sm')} SM")
             ap("")
@@ -1925,8 +2223,12 @@ class MainWindow(QMainWindow):
         kv = self.kv
         kv["gpu"].setText(f"{short_gpu(d.get('gpu_name'))}  [{d.get('gpu_id') or '--'}]")
         kv["gpu"].setToolTip(d.get("gpu_name") or "")
-        kv["chip"].setText(f"{d.get('die') or '--'} · {d.get('gpc_n', '?')}×{d.get('tpc_n', '?')} TPC · {d.get('full_sm', '?')} SM")
-        kv["chip"].setToolTip(f"完整 die：{d.get('gpc_n', '?')} GPC × {d.get('tpc_n', '?')} TPC × {d.get('sm_per_tpc', 2)} SM = {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM")
+        fam_i = FAMILIES.get(d.get("family") or "") or {}
+        spec_i = die_spec(d.get("die"))
+        kv["chip"].setText(f"{d.get('die') or '--'} · {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM"
+                           + (f" · {fam_i.get('series')}" if fam_i else ""))
+        kv["chip"].setToolTip(f"完整 die：{d.get('layout') or '--'} = {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM"
+                              + (f"（{spec_i.get('models')}）" if spec_i and spec_i.get("models") else ""))
         if d.get("driver_short") or d.get("driver_ver4") or d.get("driver_date"):
             drv = d.get("driver_short") or "驱动"
             extra = " · ".join(x for x in (d.get("driver_ver4"), d.get("driver_date")) if x)
@@ -1937,9 +2239,17 @@ class MainWindow(QMainWindow):
         kv["driver"].setText(drv)
         kv["driver"].setToolTip(d.get("driver_raw") or "")
         gsp = d.get("gsp_mode") or ""
+        turing_i = bool((FAMILIES.get(d.get("family") or "") or {}).get("tpc_unlock"))
         if gsp == "GSP":
             kv["gsp"].setText("GSP 模式")
             kv["gsp"].setStyleSheet("color:#4ade80; font-size:12px; font-weight:600;")
+        elif gsp == "UNSET":
+            if turing_i:
+                kv["gsp"].setText("未设置（Legacy 默认）")
+                kv["gsp"].setStyleSheet("color:#fbbf24; font-size:12px; font-weight:600;")
+            else:
+                kv["gsp"].setText("驱动默认")
+                kv["gsp"].setStyleSheet("color:#4ade80; font-size:12px; font-weight:600;")
         elif gsp:
             kv["gsp"].setText("Legacy 模式")
             kv["gsp"].setStyleSheet("color:#fbbf24; font-size:12px; font-weight:600;")
@@ -2007,10 +2317,12 @@ class MainWindow(QMainWindow):
         _, v_ver, s_ver, _ = self.card_ver
         v_tpc.setText(f"{d.get('active_tpc', '--')} / {d.get('full_tpc', '--')}")
         s_tpc.setText(f"满 die {d.get('full_tpc', '--')} 个 TPC · 每 TPC = 2 SM")
+        cps = int((FAMILIES.get(d.get("family") or "") or {}).get("cuda_per_sm", 0)) or 0
+        arch_cn = (FAMILIES.get(d.get("family") or "") or {}).get("arch_cn", "")
         v_sm.setText(f"{d.get('active_sm', '--')} / {d.get('full_sm', '--')}")
-        if d.get("full_sm"):
-            v_sm.setText(f"{d.get('active_sm', '--')} / {d.get('full_sm', '--')} SM · {int(d.get('active_sm', 0)) * 64} CUDA")
-        s_sm.setText("Turing 每 SM = 64 CUDA")
+        if d.get("full_sm") and cps:
+            v_sm.setText(f"{d.get('active_sm', '--')} / {d.get('full_sm', '--')} SM · {int(d.get('active_sm', 0)) * cps} CUDA")
+        s_sm.setText(f"{arch_cn} 每 SM = {cps} CUDA" if cps else "每 SM CUDA 数未知")
         tot = d.get("plm_total") or 0
         if tot:
             opened = d.get("plm_open") or 0
@@ -2027,7 +2339,10 @@ class MainWindow(QMainWindow):
         else:
             v_plm.setText("--")
             v_plm.setStyleSheet("color:#f1f5f9;")
-            s_plm.setText("未读到 PLM 门数据")
+            s_plm.setText("该系列 ssdiag 不输出 PLM 门明细"
+                          if (FAMILIES.get(d.get("family") or "") or {}) and
+                          not (FAMILIES.get(d.get("family") or "") or {}).get("tpc_unlock")
+                          else "未读到 PLM 门数据")
         v_ver.setText(d.get("verdict_state") or "--")
         v_ver.setStyleSheet("color:#4ade80;" if d.get("unlocked") else "color:#fbbf24;")
         s_ver.setText("SS / Quadro 覆盖已生效" if d.get("unlocked") else "SS / Quadro 覆盖未生效（未解锁）")
@@ -2066,16 +2381,28 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("重新部署" if redeploy else "确认开核")
         box.setIcon(QMessageBox.Question)
         box.setText("重新部署开核启动项？" if redeploy else "是否开始开核？")
+        fam = FAMILIES.get(d.get("family") or "") or {}
+        turing = bool(fam.get("tpc_unlock"))
+        reclaim = ((d.get("off") or 0) + (d.get("gpc_off") or 0)) if turing else 0
         if redeploy:
-            info = ("将重新生成解锁载荷、刷新 NVUEFI 分区文件，并修复/置顶 NVUEFI-Unlocker 固件启动项。\n"
+            info = ("将重新生成全家族解锁载荷（GTX 16 / RTX 20 / 30 / 40 通用）、刷新 NVUEFI 分区文件，并修复/置顶 NVUEFI-Unlocker 固件启动项。\n"
                     "不改变当前已解锁的运行状态；需要重启后新部署才生效。\n\n确认重新部署吗？")
         else:
             extra = ""
-            if d.get("off_pos"):
-                extra = f"\n将回收：{'、'.join(d['off_pos'])}（{d.get('active_tpc')} → {d.get('full_tpc')} TPC / {d.get('active_sm')} → {d.get('full_sm')} SM）"
+            if turing and reclaim > 0:
+                pos_all = list(d.get("off_pos") or []) + list(d.get("gpc_off_pos") or [])
+                extra = f"\n将回收：{'、'.join(pos_all)}（{d.get('active_tpc')} → {d.get('full_tpc')} TPC / {d.get('active_sm')} → {d.get('full_sm')} SM）"
+            if turing:
+                regline = "② 修改显卡注册表（GSP 模式、关闭 RTD3、关闭快速启动）\n"
+            else:
+                regline = "② 修改显卡注册表（关闭 RTD3、关闭快速启动；不强制 GSP）\n"
+                cuts = (d.get("off") or 0) + (d.get("gpc_off") or 0) + (d.get("rec") or 0)
+                if cuts > 0:
+                    extra += (f"\n说明：{fam.get('series')} 系默认固件路线只解锁 SS / Quadro 特性，"
+                              f"不回收 TPC 核心（矩阵中 {cuts} 处关闭/重构位保持原样）")
             info = ("将执行以下更改：\n"
-                    "① 压缩一个空闲磁盘分区 2.5 GB，新建 FAT32 分区 NVUEFI，写入解锁器\n"
-                    "② 修改显卡注册表（GSP 模式、关闭 RTD3、关闭快速启动）\n"
+                    "① 压缩一个空闲磁盘分区 2.5 GB，新建 FAT32 分区 NVUEFI，写入全家族解锁器\n"
+                    + regline +
                     "③ 添加固件启动项 NVUEFI-Unlocker 并置顶（以后每次开机 5 秒倒计时自动解锁）\n"
                     + extra +
                     "\n\n开核需要重启一次；属于非官方硬件寄存器修改，风险自负。\n确认开始吗？")
@@ -2097,8 +2424,14 @@ class MainWindow(QMainWindow):
         self.concl_body.setText("步骤：准备分区 → 生成载荷 → 写入分区 → 驱动注册表 → 固件启动项。整个过程约 2~5 分钟。")
         self.concl_body.setStyleSheet("color:#94a3b8;")
         self.ccard.setStyleSheet("QFrame#card { background:#13213a; border:1px solid #3b82f6; border-radius:12px; }")
-        # 始终写入 tpc_unlock=all-off：满血重部署时也要保留 TPC 覆盖（对没有 OFF 核心的卡是空操作）
-        self.worker = DeployWorker(d.get("dev") or "", tpc_unlock=True, auto_run=5)
+        # Turing：始终写入 tpc_unlock = all-off（满血重部署也保留；无 OFF 核心时是空操作）；
+        # 存在整组关闭的 GPC 行时同时写 gpc_unlock = all-off 两段式配对。
+        # RTX 30 / 40：默认固件路线只解锁 SS / Quadro，不写 tpc_unlock / gpc_unlock。
+        fam_tok = d.get("family") or ""
+        tpc = bool(fam.get("tpc_unlock"))
+        gpc = bool(tpc and fam.get("gpc_unlock") and (d.get("gpc_off") or 0) > 0)
+        self.worker = DeployWorker(d.get("dev") or "", tpc_unlock=tpc, gpc_unlock=gpc,
+                                   family=fam_tok, families=d.get("families") or None, auto_run=5)
         self.worker.sig_log.connect(self.logline)
         self.worker.sig_done.connect(self.on_deploy_done)
         self.worker.sig_err.connect(self.on_deploy_err)
@@ -2111,10 +2444,17 @@ class MainWindow(QMainWindow):
         self._pill("can", "● 部署完成，等待重启")
         self.concl_title.setText("✔ 开核已部署完成 —— 请重启电脑")
         self.concl_title.setStyleSheet("color:#86efac;")
+        fam = FAMILIES.get((self.d or {}).get("family") or "") or {}
+        if fam:
+            expect = (f"解锁后的核心状态应以重新检查结果为准（{fam.get('series')} 系默认固件路线只解锁 SS / Quadro 特性，核心数保持不变）。"
+                      if not fam.get("tpc_unlock") else
+                      "进入 Windows 后再次打开本程序，即可看到每个核心的启用状态。")
+        else:
+            expect = "进入 Windows 后再次打开本程序，即可看到每个核心的启用状态。"
         self.concl_body.setText(
             "所有文件与启动项已写入。现在需要【重启】（不要用关机再开机，也别按睡眠）。\n"
             "重启时屏幕会短暂显示解锁器的版本画面并倒计时 5 秒（按任意键可中止），随后自动进入 Windows。\n"
-            "进入 Windows 后再次打开本程序，即可看到每个核心的启用状态（应为满血 24/24）。")
+            + expect)
         self.concl_body.setStyleSheet("color:#cbd5e1;")
         self.ccard.setStyleSheet("QFrame#card { background:#0f2b1c; border:1px solid #22c55e; border-radius:12px; }")
         self._refresh_static()
@@ -2221,7 +2561,7 @@ class MainWindow(QMainWindow):
         self.concl_title.setText("✔ 还原完成 —— 请重启电脑")
         self.concl_title.setStyleSheet("color:#fca5a5;")
         self.concl_body.setText("启动项、注册表" + (("、" + "、".join(res.get("summary") or [])) if res.get("summary") else "") +
-                                " 已恢复原状。请重启电脑，驱动将回到出厂模式（40 SM / 未解锁）。\n重启后可点“重新检查”确认 VERDICT = NOT_UNLOCKED。")
+                                " 已恢复原状。请重启电脑，驱动将回到出厂模式（未解锁）。\n重启后可点“重新检查”确认 VERDICT = NOT_UNLOCKED。")
         self.concl_body.setStyleSheet("color:#cbd5e1;")
         self.ccard.setStyleSheet("QFrame#card { background:#2a1515; border:1px solid #ef4444; border-radius:12px; }")
         box = QMessageBox(self)
