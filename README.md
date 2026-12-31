@@ -2,7 +2,7 @@
 
 > **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.3.2-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.3.6-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -28,7 +28,7 @@
 
 [nv-uefi-unlocker](https://github.com/physicsdolphin/nv-uefi-unlocker) 是优秀的开源 UEFI 预驱动解锁工具，传统用法需要制作 U 盘、进固件引导加载器手动操作。本项目是它的 **Windows 图形界面封装**，并补上了完整的一键闭环：
 
-- **查核**：只读调用 `ssdiag` 读取熔丝 / 拓扑，按芯片真实布局画出 GPC × TPC 的 **ON / OFF / REC / DEF** 矩阵，直接告诉你「能不能开核」。
+- **查核**：只读调用 `ssdiag` 读取熔丝 / 拓扑，按芯片真实布局画出 GPC × TPC 的 **ON / OFF / REC / DEF** 矩阵，直接告诉你「能不能开核」。OFF 分三态标注（v1.3.6）：Turing 的 `OFF·可回收`（琥珀色实线，开核会点亮）、RTX 30 / 40 的 `OFF·出厂`（暗琥珀色虚线，出厂屏蔽、本家族不回收 TPC）、映射不可读行的 `OFF·未判`（灰蓝虚线）。
 - **免 U 盘一键开核**：不用 U 盘、不用进 BIOS 手动选启动项。点一下「开始开核 →」，程序自动压缩空闲分区建 `NVUEFI` 分区、生成并写入**全家族解锁载荷**（GTX 16 / RTX 20 / 30 / 40 通用）、修改驱动注册表、添加并置顶 `NVUEFI-Unlocker` 固件启动项。
 - **开机自动解锁**：以后每次开机，固件引导器会在版本画面 **5 秒倒计时**（按任意键可跳过）后自动执行解锁，然后自动进入 Windows。
 - **一键还原 / 回退**：删除固件启动项、恢复显卡驱动注册表、清理解锁器文件，可同时删除 `NVUEFI` 分区并把空间还给原分区。
@@ -52,7 +52,7 @@
 | 模块 | 说明 |
 | --- | --- |
 | 一键查核 | 启动后自动只读诊断（约 30~90 秒），不写任何寄存器；随时可「重新检查」 |
-| 核心矩阵 | 按芯片布局显示 3~12 个 GPC、每 GPC 4~6 TPC（AD103 为 6/6/6/4/6/6/6 混合宽度），逐格显示 ON / OFF / REC / DEF / 整组 GPC 关闭，以及每行激活数 |
+| 核心矩阵 | 按芯片布局显示 3~12 个 GPC、每 GPC 4~6 TPC（AD103 为 6/6/6/4/6/6/6 混合宽度），逐格显示 ON / OFF·可回收 / OFF·出厂 / OFF·未判 / REC / DEF / 整组 GPC 关闭，以及每行激活数与附注图例 |
 | 性能定位 | 顶部横幅：约等于哪张卡、百分比、满血度、开核收益；随当前激活核心数动态变化，按架构分别换算 |
 | 免 U 盘开核 | 自动建 512 MB FAT32 `NVUEFI` 分区 + `make-usbroot.ps1 -Family all` 生成全家族载荷 + 按家族改注册表 + 固件启动项 |
 | 开机自动 | `NVUEFI-Unlocker` 启动项置顶于 `fwbootmgr`，5 秒倒计时自动执行后链回 Windows Boot Manager |
@@ -66,7 +66,7 @@
 传统 nv-uefi-unlocker 需要 U 盘制作可引导的 EFI 目录，每次开机按快捷键从 U 盘启动。本工具把整套流程搬到了本机硬盘，**完全不需要 U 盘**：
 
 1. **自动建分区**：程序内嵌 PowerShell 脚本，自动找一个空闲空间 ≥ 1 GB 的 NTFS 固定分区，从尾部压缩出 **512 MB FAT32 分区**（载荷仅约 70 MB），卷标 `NVUEFI`（如果已有可复用的 `NVUEFI` 分区则直接复用，不重复压缩）。
-2. **生成并写入全家族载荷**：调用上游 `make-usbroot.ps1 -Family all -NoInstallPrompt -AutoRun 5 -ChainTarget windows`，一次生成 GTX 16 / RTX 20 / 30 / 40 四代资产（约 32 个文件、70 MB，含 `booter_load_*`、`fwimage_*`、`gsp_boot_*`、`v67-*-four-plm.bin`、`scrubber_ad10x.bin`、`sec2_bl_tu11x.bin` 等）。同一块 `NVUEFI` 分区可在任意一代显卡上使用，loader 会按当前显卡家族自动挑选资产。
+2. **生成并写入全家族载荷**：调用上游 `make-usbroot.ps1 -Family all -NoInstallPrompt -AutoRun 5 -ChainTarget windows`，一次生成 GTX 16 / RTX 20 / 30 / 40 四代资产（约 32 个文件、70 MB，含 `booter_load_*`、`fwimage_*`、`gsp_boot_*`、`v67-*-four-plm.bin`、`scrubber_ad10x.bin`、`sec2_bl_tu11x.bin` 等）。同一块 `NVUEFI` 分区可在任意一代显卡上使用，loader 会按当前显卡家族自动挑选资产。Release 包已在 `nv-uefi-unlocker\inputs\` 随附上游固定哈希的离线输入（NVIDIA 内核模块源码包 25 MB + `gsp_rm_boot_dbg.bin`），`make-usbroot` 校验 SHA-256 后直接使用，**部署全程无需联网**（约 20 秒生成完毕）；日志会实时流式输出生成进度。
 3. **按家族微调 `tx.ini` 与注册表**：
    - **GTX 16 / RTX 20（Turing）**：`tx.ini` 追加 `tpc_unlock = all-off`（存在整组关闭的 GPC 行时再追加 `gpc_unlock = all-off`）；注册表写入 `EnableGpuFirmware=1`（GSP）、`EnableRuntimePowerManagement=0`（关闭 RTD3，防止掉锁/睡眠蓝屏）、`HiberbootEnabled=0`（关闭快速启动）。
    - **RTX 30 / RTX 40**：**不写** `tpc_unlock` / `gpc_unlock`，**不强制**改 `EnableGpuFirmware`（保持驱动默认），只关 RTD3 与快速启动。
@@ -82,7 +82,7 @@
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.3.2-win64.zip`（约 40 MB，已包含编译好的 `NvUnlockTool.exe` 与上游 `nv-uefi-unlocker` 全部文件，**开箱即用、无需 U 盘**）。
+2. 下载 `NvUnlockTool-v1.3.6-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -90,6 +90,7 @@
      ├─ icon.png
      ├─ 使用说明.txt
      └─ nv-uefi-unlocker\       ← 上游解锁器（不要拆开，更新时整体替换这个文件夹即可）
+        └─ inputs\              ← 离线输入（内核模块源码包 + gsp_rm_boot_dbg.bin）
    ```
 4. 双击 `NvUnlockTool.exe`，UAC 选「是」。程序无数字签名，若出现 SmartScreen 提示，选择「更多信息 → 仍要运行」。
 
@@ -103,7 +104,7 @@
    - 核心矩阵：哪些 TPC 是 `ON` / `OFF` / `DEF` / `REC`，是否有整组 GPC 关闭。
    - 结论卡片：蓝色「可以开核」→ 可继续；绿色「已开核 · 满血 / 已解锁 · 特性生效」→ 已完成；红色「不在支持范围 / 无法读取」→ 按提示排查。
 3. **点「开始开核 →」**：确认弹窗里会按你的显卡系列列出将执行的操作（Turing 会列出将回收的 TPC 位置；RTX 30 / 40 会明确提示只解锁 SS / Quadro 特性、核心数不变），点「是，开始开核」。
-4. **等待 2~5 分钟**：程序依次执行「准备分区 → 生成全家族载荷 → 写入分区 → 驱动注册表 → 固件启动项」，过程中不要关闭程序或断电。
+4. **等待约 1~3 分钟**：程序依次执行「准备分区 → 生成全家族载荷 → 写入分区 → 驱动注册表 → 固件启动项」，过程中不要关闭程序或断电（v1.3.4 起生成载荷阶段日志实时滚动输出，离线输入就绪后约 20 秒完成）。
 5. **重启电脑**：部署完成后点「立即重启」。重启时屏幕会出现解锁器版本画面并倒计时 **5 秒**，**请不要按键**，让它自动执行；随后会自动进入 Windows。
 6. **验证**：进系统后再次打开本工具，查看矩阵与结论徽章；每个 GPC 的 TPC 状态一目了然。
 7. **想回退**：点左下角「还原 / 回退」，按提示选择是否同时删除 `NVUEFI` 分区，重启后即恢复出厂状态。
@@ -157,6 +158,8 @@
 若提示 `创建 NVUEFI 分区失败（NOSPACE）`，报错里会列出各盘 `free=…GB`：把任意一个 NTFS 分区腾出 ≥ 1 GB 即可（清空回收站、临时文件、`powercfg /h off` 关闭休眠释放 `hiberfil.sys`）。工具只需要 512 MB 分区，不再像 v1.3.0 那样要求 6 GB。
 
 若报错是 `no volumes with drive letters` 或 `volume enumeration failed`，说明该机器上 PowerShell 的存储模块（`Get-Volume` / `Get-Partition`）异常返回空，**不是磁盘没空间**。v1.3.2 起改用 WMI `Win32_LogicalDisk` 枚举卷，并自动退回系统自带 `diskpart` 完成压缩、新建、格式化与分配盘符，不依赖 PowerShell 存储模块。
+
+若报错是 `C: NTFS free=0.00GB size=0.0GB`（某些笔记本上 WMI 的 `Size` / `FreeSpace` 读成 0），v1.3.3 起容量改由 `.NET DriveInfo` 优先并合并 `Win32_Volume`、`Win32_LogicalDisk`、`Get-PSDrive` 多路来源取最大有效值；即使全都读不到也会直接对 NTFS 卷与 C~L 盘符依次 `diskpart` 尝试压缩 512 MB → 新建 → 快速格式化 FAT32 → 分配盘符，并以「新盘符可写」作为成功判据；复用已有 `NVUEFI` 分区时还识别根目录含 `EFI\BOOT\BOOTX64.EFI` 的小 FAT32 卷。
 </details>
 
 <details>
@@ -188,6 +191,42 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 <summary><b>10. 唯一显卡直连显示器，解锁时黑屏/闪烁正常吗？</b></summary>
 
 正常。解锁过程中屏幕可能黑屏/闪烁数秒，请勿断电；等待自动进入 Windows 即可。
+</details>
+
+<details>
+<summary><b>11. 部署完成、重启后仍显示「未开核」？（v1.3.5 起自动诊断）</b></summary>
+
+重新打开本程序（会自动检查一次，或点「重新检查」），程序会读取 UEFI 固件启动顺序（`NVUEFI-Unlocker` 是否在第一位）与 `NVUEFI` 分区根目录的 `loader.log`（解锁器每次开机覆盖写入），在结论卡片下方给出 ⚠ 提示，并在运行日志打印「开机解锁诊断」（导出报告含 `[开机解锁诊断]` 段）：
+
+- **NVUEFI 分区上没有 `loader.log`** → 重启时解锁器根本没有被执行（显卡上没有任何写入）。确认重启时是否出现 5 秒倒计时画面；否则点「开始开核 →」重新部署（会重新创建并把 `NVUEFI-Unlocker` 置顶），并检查 Secure Boot 已关闭、BIOS 启动顺序未被厂商快捷启动跳过。
+- **`loader.log` 判定解锁未作用到本卡 / 跳过本卡 / 倒计时被按键中止** → 解锁器执行了但没生效。重启时不要在倒计时内按键；若提示跳过本卡，请重新部署（重新生成全家族载荷）；把 `X:\loader.log` 发给作者可进一步分析。
+- **`loader.log` 判定 `unlock=true`，但进入 Windows 后仍未生效** → 解锁成功但进系统后被平台复位/掉电清掉（睡眠、快速启动、驱动重载、独显省电等）。请用「关机再开机 / 重启」冷启动，不要用睡眠。
+- `loader.log` 早于部署时间，说明部署后的那次重启并没有运行解锁器（按第一条处理）。
+
+> RTX 2050 Laptop（GA107）等机型实测：首次重启若未出现解锁器画面会显示未开核，重启出现 5 秒倒计时画面后即 `UNLOCKED`（8/10 TPC = 16/20 SM）。
+</details>
+
+<details>
+<summary><b>12. 已开核（UNLOCKED）但矩阵里还有 OFF 格，是不是没开全？（v1.3.6 起区分标注）</b></summary>
+
+不是。矩阵的 ON / OFF 读的是硬件熔丝层「这个 TPC 物理上是否使能」，`UNLOCKED` 判定的是 SS / Quadro 特性覆盖（FEAT 覆盖）是否生效，两者不是同一层。v1.3.6 起 OFF 分三态：
+
+| 显示 | 样式 | 适用 | 含义 |
+| --- | --- | --- | --- |
+| `OFF·可回收` | 琥珀色实线 | GTX 16 / RTX 20（Turing） | 被熔丝关闭但健康可回收，开核由 `tpc_unlock = all-off` 点亮（整组 GPC 行另加 `gpc_unlock = all-off`） |
+| `OFF·出厂` | 暗琥珀色虚线 | RTX 30 / 40（Ampere / Ada，含 RTX 2050 等 GA107） | 出厂熔丝屏蔽，默认固件路线不回收 TPC，核心数保持出厂规格 |
+| `OFF·未判` | 灰蓝虚线 | DEF/CP 映射不可读的行 | 无法判定是否健康，不计入可回收 |
+
+- 例：GTX 1660 SUPER（TU116）满 die 24 SM 中屏蔽 1 个 TPC（GPC2.TPC0）→ 11/12 TPC = 22/24 SM，标注 `OFF·可回收`，开核后 12/12 = 24 SM（约 +9%）；
+- 例：RTX 2050 Laptop（GA107）满 die 20 SM 中屏蔽 2 个 TPC（GPC0.TPC0、GPC1.TPC0）→ 8/10 TPC = 16/20 SM = 2048 CUDA，标注 `OFF·出厂`，开核后 `UNLOCKED`（横幅「满血度 80%」为 16/20，「100% 状态」是相对同为 2048 CUDA 的 RTX 3050 Laptop 的性能定位）。
+
+矩阵右上角附注会按状态显示「OFF·可回收＝开核后点亮」或「OFF·出厂＝出厂屏蔽，不回收 TPC」；鼠标悬停可看具体原因。
+</details>
+
+<details>
+<summary><b>13. 日志停在「[2/5] 生成解锁载荷」很久不动？（v1.3.4 已修复）</b></summary>
+
+上游 `make-usbroot.ps1` 生成载荷必须有 NVIDIA 内核模块源码包（25 MB，来自 download.nvidia.com），无缓存时需联网下载、国内网络耗时可达数分钟以上；旧版把 PowerShell 输出整体缓冲到结束才显示，看起来像卡死。v1.3.4 起 Release 包在 `nv-uefi-unlocker\inputs\` 随附两个固定哈希的离线输入（源码包与 `gsp_rm_boot_dbg.bin`），脚本校验 SHA-256 后直接使用（日志显示 `SHA-256 verified (cached)`），部署全程不联网；日志改为流式输出 `make-usbroot` 每一行（`│` 前缀），超时 15 分钟并附最后几行输出。
 </details>
 
 ## 🛠 从源码运行与构建
@@ -228,7 +267,8 @@ python -m venv .venv
 ### 运行解析测试（可选）
 
 ```powershell
-python tests\test_families.py   # 多家族解析 / 结论 / 性能定位 / 部署参数测试（自带合成样例，无需显卡）
+python tests\test_families.py   # 多家族解析 / 结论 / 性能定位 / OFF 三态标注 / 部署参数测试（自带合成样例，无需显卡）
+python tests\test_diag.py       # 开机解锁诊断（loader.log 解析、固件启动顺序、提示文案测试，无需显卡）
 python tests\test_parse.py      # 用本机真实 ssdiag 输出（ssdiag_elevated.txt）回归，文件不存在时自动跳过
 ```
 
@@ -259,7 +299,8 @@ nv-uefi-unlocker-ui/
 │  └─ 使用说明.txt           # 随 Release 包分发的详细使用说明
 ├─ tests/
 │  ├─ families.py            # 合成各家族 ssdiag 样例（GTX 16 / RTX 20 / 30 / 40）
-│  ├─ test_families.py       # 多家族解析 / 结论 / 性能定位 / 部署参数测试
+│  ├─ test_families.py       # 多家族解析 / 结论 / 性能定位 / OFF 三态标注 / 部署参数测试
+│  ├─ test_diag.py           # 开机解锁诊断测试（loader.log / 固件启动顺序 / 提示文案）
 │  └─ test_parse.py          # 真实 ssdiag 输出回归（缺少样例文件时跳过）
 ├─ LICENSE                   # GPL-2.0
 ├─ README.md
@@ -269,6 +310,22 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.3.6**
+  - **核心矩阵 OFF 三态显示**（只改显示与文案，判定逻辑不变）：Turing（GTX 16 / RTX 20）的熔丝 OFF 格显示 `OFF·可回收`（琥珀色实线，开核由 `tpc_unlock = all-off` 点亮）；非 Turing 家族（RTX 30 / 40，Ampere / Ada）显示 `OFF·出厂`（暗琥珀色虚线，出厂屏蔽、本家族不回收 TPC）；DEF/CP 映射不可读行的 OFF 单独显示 `OFF·未判`（灰蓝虚线）。
+  - tooltip 细化：`被熔丝关闭 · 健康可回收（开核后由 tpc_unlock 点亮）`、`出厂熔丝屏蔽（本家族不回收 TPC）`、整组 GPC 关闭行分别注明 `gpc_unlock = all-off 两段式` / `出厂屏蔽`。
+  - 矩阵右上角附注按状态显示「OFF·可回收＝开核后点亮」或「OFF·出厂＝出厂屏蔽，不回收 TPC」；非 Turing 结论文案补「（出厂屏蔽）」。
+  - 使用说明新增 FAQ 0b（GTX 1660 SUPER 22→24 SM 与 RTX 2050 16/20 SM 示例），新增 RTX 2050 / GTX 1660 SUPER 标注回归测试与预览样例。
+- **v1.3.5**
+  - **开机解锁诊断**：每次「检查」后自动读取 `NVUEFI` 分区根目录的 `loader.log`（解锁器每次开机覆盖写入，含资产家族、HANDOFF-OUT 解锁判定、跳过/中止信息）与 UEFI 固件启动顺序（`NVUEFI-Unlocker` 是否第一位），并比较 `loader.log` 时间与部署时间。
+  - 未解锁时在结论卡片追加 ⚠ 提示，区分三种情况：解锁器没被执行（没有 `loader.log`）、执行了但本卡未生效/被跳过/倒计时被按键中止、EFI 解锁成功但进 Windows 后被平台复位清除；运行日志打印「固件启动顺序 / 开机解锁日志」诊断行，导出报告新增 `[开机解锁诊断]` 段。
+- **v1.3.4**
+  - **修复部署「生成载荷」阶段长时间无反应**：`make-usbroot.ps1` 生成载荷需要 NVIDIA 内核模块源码包（25 MB，来自 download.nvidia.com），旧版把 PowerShell 输出整体缓冲到结束才显示，期间界面停在 `[2/5]` 看起来像卡死。
+  - Release 包随附离线输入 `nv-uefi-unlocker\inputs\`（内核模块源码包 25 MB + Turing 用的 128 KB `gsp_rm_boot_dbg.bin`），脚本按内置 SHA-256 校验后直接使用，部署全程不联网（实测 19.3 秒生成 32 个文件 / 69 MB 全家族载荷）。
+  - 部署改为流式读取 PowerShell 输出，日志实时显示 `make-usbroot` 每一行（`│` 前缀）；载荷生成超时 15 分钟，超时/失败给出最后几行输出。
+- **v1.3.3**
+  - **修复 `free=0.00GB size=0.0GB` 导致分区创建被跳过**：部分机器上 WMI `Win32_LogicalDisk` 的 `Size` / `FreeSpace` 返回空值（读成 0），脚本误判「所有盘都没空间」从未真正尝试建分区。
+  - 容量/剩余空间改由 `.NET DriveInfo` 优先并合并 `Win32_Volume`、`Win32_LogicalDisk`（CIM/WMI）、`Get-PSDrive` 多路来源取最大有效值；即使全读不到也直接对 NTFS 卷与 C~L 盘符依次 `diskpart` 尝试压缩 512 MB → 新建 → 快速格式化 FAT32 → 分配盘符；成功以「盘符可写」为准。
+  - 复用已有 `NVUEFI` 分区时，除卷标外还识别根目录已有 `EFI\BOOT\BOOTX64.EFI` 的小 FAT32 分区；失败明细带上各来源与 `diskpart` 输出片段。
 - **v1.3.2**
   - **修复 `no volumes with drive letters` / `volume enumeration failed`**：根因是部分机器上 Windows PowerShell 存储模块（`Get-Volume`）返回空，与磁盘空间无关。分区脚本改用 WMI `Win32_LogicalDisk` 枚举卷，并在存储 cmdlet 不可用时自动退回系统自带 `diskpart` 完成压缩 / 新建 FAT32 / 格式化 / 分配盘符，失败时自动回滚；还原删分区也增加了 `diskpart` 按盘符删除并扩回原分区的兜底。
   - 已部署 v1.3.0 / v1.3.1 的用户无需重新部署；仅在报错的那台机器上换用新 exe 即可。

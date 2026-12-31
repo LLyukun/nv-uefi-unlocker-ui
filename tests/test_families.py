@@ -351,4 +351,73 @@ assert '"-Family", "all"' in src and "tpc_unlock = all-off" in src and "gpc_unlo
 assert "self.gsp = self.family in (\"tu10x\", \"tu11x\")" in src
 assert "if self.gpc_unlock and" in src and "if self.tpc_unlock and" in src
 
+# ------------------------------------------------------------------ 14. 矩阵 OFF 标注（非 Turing 家族 = 出厂屏蔽，不回收）
+d = M.parse_ssdiag(S_3070)          # GA104（ga102），GPC4.TPC0 被熔丝关闭
+row = d["matrix"][4]
+shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
+assert_eq(shown, "OFF_FIX", "3070 OFF shown")
+assert "出厂熔丝屏蔽" in tip and "RTX 30" in tip and "不回收 TPC" in tip, f"3070 OFF tip: {tip}"
+assert_eq(M.CELL_TEXT["OFF_FIX"], "OFF·出厂", "OFF_FIX text")
+assert "dashed" in M.CELL_STYLES["OFF_FIX"], "OFF_FIX style dashed"
+shown, tip = M.matrix_cell_view(d, row, 1, "ON")
+assert_eq((shown, tip), ("ON", "GPC4.TPC1 · 已启用 · 2 SM"), "3070 ON unchanged")
+
+d = M.parse_ssdiag(S_4090)          # AD102，整组 GPC0 关闭（Ada）
+row = d["matrix"][0]
+assert_eq(row["gpc_disabled"], True, "4090 GPC0 disabled flag")
+shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
+assert_eq(shown, "OFF_FIX", "4090 gpc_disabled shown")
+assert "整组 GPC 关闭" in tip and "出厂屏蔽" in tip, f"4090 gpc_disabled tip: {tip}"
+
+d = M.parse_ssdiag(S_2080TI)        # Turing：OFF 仍是“健康可回收”，不改标为出厂屏蔽
+row = d["matrix"][5]
+shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
+assert_eq(shown, "OFF", "2080Ti OFF shown")
+assert "健康可回收" in tip and "开核后" in tip and "出厂" not in tip, f"2080Ti OFF tip: {tip}"
+
+d = M.parse_ssdiag(S_1660S)         # GTX 1660 SUPER（TU116）：OFF 标注为可回收、开核点亮
+row = d["matrix"][2]
+shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
+assert_eq(shown, "OFF", "1660S OFF shown")
+assert "健康可回收" in tip and "tpc_unlock" in tip and "出厂" not in tip, f"1660S OFF tip: {tip}"
+assert_eq(M.CELL_TEXT["OFF"], "OFF·可回收", "OFF text")
+assert "dashed" not in M.CELL_STYLES["OFF"], "OFF style solid"
+k = M.classify(d)
+assert_eq(k[0], "can", "1660S classify kind")
+assert "可回收 1 个 TPC" in k[1] and "开核后预计达到 12 TPC / 24 SM" in k[2], "1660S classify reclaim"
+
+d = M.parse_ssdiag(S_TU_GPC)        # Turing 整 GPC 行：保持原提示并说明可回收
+row = d["matrix"][2]
+shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
+assert_eq((shown, tip), ("OFF", "GPC2.TPC0 · 整组 GPC 关闭（GPC disabled） · 健康可回收（gpc_unlock = all-off 两段式）"),
+          "TU GPC shown/tip")
+
+d = M.parse_ssdiag(S_UNMAPPED)      # 未映射行：单列 OFF_UNK（未判），不改标也不可回收
+row = d["matrix"][1]
+shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
+assert_eq(shown, "OFF_UNK", "unmapped shown")
+assert "映射不可读" in tip and "出厂" not in tip and "可回收" not in tip, f"unmapped tip: {tip}"
+assert_eq(M.CELL_TEXT["OFF_UNK"], "OFF·未判", "OFF_UNK text")
+
+# 非 Turing 的 DEF 仍为 DEF；Turing 的 [REC]/[DEF] 不受影响
+shown, tip = M.matrix_cell_view(d, row, 1, "DEF")
+assert_eq(shown, "DEF", "DEF unchanged")
+
+# ------------------------------------------------------------------ 15. RTX 2050 Laptop（GA107，实机成功样例：16/20 SM，TPC0 出厂屏蔽）
+S_2050 = F.make_sample(
+    gpu="NVIDIA GeForce RTX 2050", dev="25ad", fam_line="ga102 (Ampere)", die="GA107",
+    verdict="UNLOCKED", verdict_fam="ampere", rows=rows_for("GA107", off={(0, 0), (1, 0)}))
+d = check(S_2050)
+assert_eq((d["family"], d["full_tpc"], d["full_sm"], d["active_tpc"], d["active_sm"]), ("ga102", 10, 20, 8, 16), "2050 counts")
+assert_eq((d["off"], d["gpc_off"], d["def"]), (2, 0, 0), "2050 cuts")
+k = M.classify(d)
+assert_eq((k[0], k[1]), ("done", "已解锁 · 特性生效（8/10 TPC = 16/20 SM）"), "2050 classify title")
+assert "2 个关闭的 TPC（出厂屏蔽）" in k[2] and "RTX 30 系默认固件路线不回收 TPC 核心" in k[2], "2050 classify note"
+p = d["perf"]
+assert_eq((p["equiv"], p["pct"], p["filled"], p["cuda"]), ("RTX 3050 Laptop", 100, 80, 2048), "2050 perf")
+for g in (0, 1):
+    shown, tip = M.matrix_cell_view(d, d["matrix"][g], 0, d["matrix"][g]["cells"][0])
+    assert_eq(shown, "OFF_FIX", f"2050 GPC{g}.TPC0 shown")
+    assert "出厂熔丝屏蔽" in tip, f"2050 GPC{g}.TPC0 tip: {tip}"
+
 print("ALL FAMILY TESTS PASSED")

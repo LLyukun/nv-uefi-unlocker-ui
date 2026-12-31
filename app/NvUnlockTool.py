@@ -16,6 +16,7 @@ import time
 import shutil
 import ctypes
 import platform
+import threading
 import subprocess
 import traceback
 from pathlib import Path
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.3.2"
+APP_VER = "1.3.6"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -207,6 +208,67 @@ def run_ps_file(path, extra_args=None, cwd=None, timeout=300):
     if extra_args:
         args += [str(a) for a in extra_args]
     return run_hidden(args, cwd=cwd, timeout=timeout, enc="utf-8")
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _dec_console(b):
+    """Decode a console/output byte chunk: UTF-8 first, then OEM code page (CP936/437), ANSI, GBK."""
+    if not b:
+        return ""
+    for e in ("utf-8", "oem", "mbcs", "gbk"):
+        try:
+            return b.decode(e)
+        except Exception:
+            continue
+    return b.decode("utf-8", "replace")
+
+
+def run_ps_file_stream(path, extra_args=None, cwd=None, timeout=1200, on_line=None):
+    """Run a PowerShell script and stream each output line to on_line as it arrives.
+    Returns (returncode, collected_text, timed_out)."""
+    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)]
+    if extra_args:
+        args += [str(a) for a in extra_args]
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0
+    p = subprocess.Popen(args, cwd=str(cwd) if cwd else None, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW, startupinfo=si)
+    state = {"timed_out": False}
+
+    def _kill():
+        state["timed_out"] = True
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+    timer = threading.Timer(timeout, _kill)
+    timer.daemon = True
+    timer.start()
+    chunks = []
+    try:
+        for raw in iter(p.stdout.readline, b""):
+            line = ANSI_RE.sub("", _dec_console(raw)).rstrip("\r\n")
+            if not line.strip():
+                continue
+            chunks.append(line)
+            if on_line:
+                try:
+                    on_line(line)
+                except Exception:
+                    pass
+        p.wait()
+    finally:
+        timer.cancel()
+        try:
+            p.stdout.close()
+        except Exception:
+            pass
+    rc = p.returncode if p.returncode is not None else -1
+    return rc, "\n".join(chunks), state["timed_out"]
 
 
 def parse_kv(text):
@@ -604,7 +666,7 @@ def classify(d: dict):
     cuts = off + gpc_off + d.get("rec", 0)
     tpc_note = ""
     if cuts > 0:
-        tpc_note = (f"\n矩阵中检测到 {off + gpc_off} 个关闭的 TPC、{d.get('rec', 0)} 个 [REC]；"
+        tpc_note = (f"\n矩阵中检测到 {off + gpc_off} 个关闭的 TPC（出厂屏蔽）、{d.get('rec', 0)} 个 [REC]；"
                     f"{series} 系默认固件路线不回收 TPC 核心，核心数保持 {act}/{full} TPC = {sm}/{fsm} SM。")
     elif deff > 0:
         tpc_note = (f"\n矩阵中检测到 {deff} 个带缺陷 / 保护标记的 TPC（[DEF]，不可开启）；"
@@ -820,6 +882,331 @@ def detect_deployment():
     return {"mode": "none", "deployed_at": "", "guid": "", "letter": "", "state": st or {}}
 
 
+# ------------------------------------------------------- boot diagnostics ----
+# 开机后“仍然未解锁”的常见原因只有三类：
+#   ① 解锁器根本没执行（启动项没生效 / Secure Boot 开着）→ NVUEFI 分区上没有 loader.log；
+#   ② 解锁器执行了但没作用于本卡（载荷家族缺失、倒计时内按键中止）→ loader.log 有判定行；
+#   ③ EFI 侧解锁成功、进 Windows 后被清（驱动/平台复位、睡眠、快速启动）。
+# loader.log 每次开机由解锁器覆盖写入到 NVUEFI 分区根目录（上游文档：盘上没有 loader.log
+# 说明 EFI 根本没被执行）。这里读它 + 读固件启动顺序，把三类原因直接区分出来。
+
+LOADER_LOG_READ_LIMIT = 400_000
+_LOADER_FAMILY_RE = re.compile(r"TX: device ([0-9a-fA-F:]+) -> asset family '([^']+)'")
+
+
+def _nvuefi_letters(letter=""):
+    out = []
+
+    def _add(v):
+        v = str(v or "").strip()
+        if re.match(r"^[A-Za-z](?::[\\/]?|[\\/])?$", v):
+            lt = v[0].upper() + ":"
+            if lt not in out:
+                out.append(lt)
+
+    if letter:
+        _add(letter)
+    try:
+        f = find_nvuefi_letter()
+        if f:
+            _add(f)
+    except Exception:
+        pass
+    return out
+
+
+def read_loader_log(letter=""):
+    """读取 NVUEFI 分区根目录的 loader.log，解析 EFI 侧解锁判定（每次开机覆盖写入）。"""
+    info = {"exists": False, "path": "", "size": 0, "mtime": 0.0, "mtime_str": "",
+            "tail": [], "key_lines": [], "summary": "", "outcome": "none",
+            "efi_unlocked": None, "family": "", "attempted": None, "skipped": None,
+            "aborted": False, "proceeded": False, "after_deploy": None}
+    if letter and (os.sep in str(letter) or "/" in str(letter)):
+        cands = [Path(str(letter)) / "loader.log"]
+    else:
+        cands = [Path(lt + "\\loader.log") for lt in _nvuefi_letters(letter)]
+    if not cands:
+        return info
+    p = None
+    for cand in cands:
+        if cand.is_file():
+            p = cand
+            break
+    if p is None:
+        try:
+            info["path"] = str(cands[0])
+        except Exception:
+            info["path"] = "loader.log"
+        return info
+    try:
+        st = p.stat()
+        with open(p, "rb") as fh:
+            try:
+                fh.seek(max(0, st.st_size - LOADER_LOG_READ_LIMIT))
+            except Exception:
+                pass
+            raw = fh.read()
+        text = raw.decode("utf-8", errors="replace")
+    except Exception as e:
+        info["path"] = str(p)
+        info["summary"] = "无法读取 loader.log：" + str(e)
+        return info
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").split("\n") if ln.strip()]
+    info.update({
+        "exists": True, "path": str(p), "size": st.st_size, "mtime": st.st_mtime,
+        "mtime_str": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "tail": lines[-25:],
+    })
+    for ln in lines:
+        m = _LOADER_FAMILY_RE.search(ln)
+        if m:
+            info["family"] = m.group(2)
+            info["key_lines"].append(ln.strip())
+            continue
+        if "multi-GPU pass complete" in ln:
+            m2 = re.search(r"\((\d+)\s*target\(s\):\s*(\d+)\s*attempted,\s*(\d+)\s*skipped", ln)
+            if m2:
+                info["attempted"] = int(m2.group(2))
+                info["skipped"] = int(m2.group(3))
+            info["key_lines"].append(ln.strip())
+            continue
+        if "HANDOFF-OUT:" in ln:
+            info["key_lines"].append(ln.strip())
+            tail = ln.split("HANDOFF-OUT:", 1)[1]
+            if re.search(r"ss0_unlock=true", tail) or re.search(r"tu10x:unlock=true", tail):
+                info["efi_unlocked"] = True
+            elif re.search(r"ss0_unlock=false", tail) or re.search(r"tu10x:unlock=false", tail):
+                info["efi_unlocked"] = False
+            continue
+        if "POST-GOP:" in ln and ("CANARY=" in ln or "unlock" in ln.lower()):
+            info["key_lines"].append(ln.strip())
+            continue
+        if "CONFIRM:" in ln:
+            low = ln.lower()
+            # 横幅里的 “ANY key aborts” 只是说明文字，不是中止事件
+            if "any key aborts" in low and "proceed" not in low and "elapsed" not in low:
+                continue
+            if "proceed" in low or "elapsed" in low:
+                info["proceeded"] = True
+            elif any(k in low for k in ("abort", "cancel", "timeout", "no key", "declin")):
+                info["aborted"] = True
+            continue
+        if "CHAIN-BOOT: BootOrder" in ln or "CHAIN-BOUNDARY: StartImage" in ln:
+            info["key_lines"].append(ln.strip())
+            continue
+        if "loader::logging: nv-uefi-unlocker" in ln:
+            info["key_lines"].append(ln.strip())
+    parts = []
+    if info["family"]:
+        parts.append(f"资产家族 {info['family']}")
+    if info["attempted"] is not None:
+        parts.append(f"处理 {info['attempted']} 张 / 跳过 {info['skipped']} 张")
+    if info["efi_unlocked"] is True:
+        parts.append("EFI 侧解锁成功（unlock=true）")
+    elif info["efi_unlocked"] is False:
+        parts.append("EFI 侧解锁未生效（unlock=false）")
+    if info["aborted"]:
+        parts.append("倒计时内被按键中止")
+    elif info["proceeded"]:
+        parts.append("倒计时结束已自动执行")
+    if not parts:
+        parts.append("日志存在，但未识别到 TX 判定行（可能中途退出或仅进入确认屏）")
+    info["summary"] = " · ".join(parts)
+    if info["efi_unlocked"] is True:
+        info["outcome"] = "unlocked"
+    elif info["efi_unlocked"] is False:
+        info["outcome"] = "not_unlocked"
+    elif info["aborted"]:
+        info["outcome"] = "aborted"
+    elif info["skipped"]:
+        info["outcome"] = "skipped"
+    elif info["proceeded"]:
+        info["outcome"] = "unknown"
+    else:
+        info["outcome"] = "confirm_only"
+    return info
+
+
+def fw_boot_order():
+    """读取 UEFI 固件启动顺序（{fwbootmgr} displayorder），定位 NVUEFI-Unlocker 的位置。"""
+    out = {"ok": False, "order": [], "our_pos": -1, "first": "", "our_guid": "", "error": ""}
+    try:
+        rc, txt = bcd(["/enum", "{fwbootmgr}"])
+    except Exception as e:
+        out["error"] = str(e)
+        return out
+    if rc != 0:
+        out["error"] = re.sub(r"\s+", " ", (txt or "").strip())[:120] or f"exit {rc}"
+        return out
+    lines = (txt or "").replace("\r\n", "\n").split("\n")
+    order = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^\s*displayorder\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[i], re.I)
+        if m:
+            order.append(m.group(1).lower())
+            j = i + 1
+            while j < len(lines):
+                m2 = re.match(r"^\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[j])
+                if not m2:
+                    break
+                order.append(m2.group(1).lower())
+                j += 1
+            i = j
+            continue
+        i += 1
+    if not order:
+        out["error"] = "未解析到 displayorder"
+        return out
+    descs = {}
+    try:
+        for g, desc, _blk in fw_entries():
+            descs[g.lower()] = desc
+    except Exception:
+        pass
+    out["ok"] = True
+    out["order"] = [{"guid": g, "desc": re.sub(r"[\x00-\x1f^]+", "", descs.get(g, "")).strip()} for g in order]
+    out["first"] = out["order"][0]["desc"] if out["order"] else ""
+    for idx, it in enumerate(out["order"]):
+        nm = (it["desc"] or "").lower()
+        if "nvuefi" in nm or "unlocker" in nm:
+            out["our_pos"] = idx
+            out["our_guid"] = it["guid"]
+            break
+    return out
+
+
+def deploy_diagnostics(di=None):
+    """汇总开机解锁诊断：loader.log 是否写入、EFI 侧判定、固件启动项位置、与部署时间的先后。"""
+    di = di if di is not None else detect_deployment()
+    mode = di.get("mode", "none")
+    st = di.get("state") or {}
+    dep = st.get("deployed_at") or ""
+    letter = di.get("letter") or ""
+    log = read_loader_log(letter)
+    fw = fw_boot_order()
+    if fw.get("ok"):
+        g = (st.get("fw_entry_guid") or "").lower()
+        if fw.get("our_pos", -1) < 0 and g:
+            for idx, it in enumerate(fw.get("order") or []):
+                if it.get("guid") == g:
+                    fw["our_pos"] = idx
+                    fw["our_guid"] = g
+                    break
+    if log.get("exists") and dep:
+        try:
+            dep_ts = datetime.fromisoformat(dep).timestamp()
+            log["after_deploy"] = log["mtime"] >= dep_ts - 180
+        except Exception:
+            log["after_deploy"] = None
+    return {"mode": mode, "deployed_at": dep, "letter": letter, "log": log, "fw": fw}
+
+
+def boot_diag_hint(bd, unlocked=False):
+    """未解锁时，给结论卡片补一句定位提示；无需提示时返回空串。"""
+    bd = bd or {}
+    if unlocked:
+        return ""
+    mode = bd.get("mode", "none")
+    log = bd.get("log") or {}
+    fw = bd.get("fw") or {}
+    if mode not in ("tool", "manual") and not log.get("exists"):
+        return ""
+    if not log.get("exists"):
+        h = "\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log —— 重启时解锁器没被执行（启动项未生效或 Secure Boot 仍开启），详情见下方运行日志。"
+        if fw.get("ok") and fw.get("our_pos", -1) > 0:
+            h = f"\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，且启动项 NVUEFI-Unlocker 排在第 {fw['our_pos'] + 1} 位 —— 重启时没被执行，请重新部署置顶。"
+        elif fw.get("ok") and fw.get("our_pos", -1) < 0:
+            h = "\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，固件启动顺序里也没有 NVUEFI-Unlocker 启动项 —— 请点“开始开核 →”重新部署修复。"
+        return h
+    if log.get("after_deploy") is False:
+        return (f"\n⚠ 开机解锁记录：loader.log 仍是部署前的旧记录（最后写入 {log.get('mtime_str')}）—— 部署后的重启没运行解锁器，详情见下方运行日志。")
+    oc = log.get("outcome")
+    if oc == "unlocked":
+        return ("\n⚠ 开机解锁记录：解锁器本次已成功解锁（loader.log: unlock=true），进 Windows 后被平台复位/掉电清除；请用关机再开机冷启动、不要睡眠，详情见运行日志。")
+    if oc == "not_unlocked":
+        return ("\n⚠ 开机解锁记录：解锁器已运行但本卡未生效（loader.log: unlock=false）；请把 X:\\loader.log 发我，详情见运行日志。")
+    if oc == "aborted":
+        return "\n⚠ 开机解锁记录：解锁器在 5 秒倒计时内被按键中止，本次开机没有执行解锁；重启时请不要按键。"
+    if oc == "skipped":
+        return ("\n⚠ 开机解锁记录：解锁器已运行但跳过了本显卡（未找到对应家族载荷）；请重新部署并把 X:\\loader.log 发我。")
+    if oc == "confirm_only":
+        return "\n⚠ 开机解锁记录：解锁器只走到确认屏、事务未完成（倒计时被中止或中途退出）；重启时不要按键，详情见运行日志。"
+    return ""
+
+
+def boot_diag_log_lines(bd, unlocked=False):
+    """把诊断结果生成运行日志行（列表）。"""
+    bd = bd or {}
+    out = []
+    fw = bd.get("fw") or {}
+    log = bd.get("log") or {}
+    mode = bd.get("mode", "none")
+    if fw.get("ok"):
+        names = [it.get("desc") or it.get("guid") for it in (fw.get("order") or [])]
+        out.append("固件启动顺序：" + " → ".join(names[:6]) + (" …" if len(names) > 6 else ""))
+        if fw.get("our_pos", -1) < 0:
+            out.append("    ⚠ 固件启动顺序里没有 NVUEFI-Unlocker 启动项（开机不会自动解锁）→ 点“开始开核 →”重新部署修复。")
+        elif fw.get("our_pos", -1) > 0:
+            out.append(f"    ⚠ NVUEFI-Unlocker 在启动顺序第 {fw['our_pos'] + 1} 位，不在第一位（可能被其它启动项抢先）→ 重新部署可置顶。")
+        else:
+            out.append("    ✔ NVUEFI-Unlocker 位于固件启动顺序第 1 位")
+    elif mode != "none":
+        out.append("固件启动顺序：读取失败（" + (fw.get("error") or "未知") + "）")
+    if log.get("exists"):
+        out.append(f"开机解锁日志：{log['path']}（{log['size'] / 1024:.1f} KB，写入于 {log['mtime_str']}）")
+        out.append("    判定：" + (log.get("summary") or "--"))
+        if log.get("after_deploy") is False:
+            out.append("    ⚠ 该日志早于部署时间（" + str(bd.get("deployed_at") or "").replace("T", " ") + "）：部署后的重启没有运行解锁器")
+        for kl in (log.get("key_lines") or [])[-4:]:
+            out.append("    │ " + (kl if len(kl) <= 220 else kl[:217] + "..."))
+        if not unlocked and log.get("tail"):
+            out.append("    loader.log 末尾：" + log["tail"][-1][:220])
+    elif mode in ("tool", "manual"):
+        out.append(f"⚠ 未找到开机解锁日志 {bd.get('letter') or 'NVUEFI:'}\\loader.log —— 部署后重启时解锁器没有运行（启动项未生效或 Secure Boot 仍开启）")
+    return out
+
+
+def boot_diag_report_lines(bd, unlocked=False):
+    """诊断报告里的 [开机解锁诊断] 段。"""
+    bd = bd or {}
+    fw = bd.get("fw") or {}
+    log = bd.get("log") or {}
+    mode = bd.get("mode", "none")
+    if mode == "none" and not log.get("exists"):
+        return []
+    L = []
+    L.append(f"部署记录：{mode}" + (f" · 部署时间 {str(bd.get('deployed_at') or '').replace('T', ' ')}" if bd.get("deployed_at") else "")
+             + (f" · NVUEFI 分区 {bd.get('letter')}" if bd.get("letter") else ""))
+    if fw.get("ok"):
+        for idx, it in enumerate((fw.get("order") or [])[:8]):
+            nm = it.get("desc") or "(无描述)"
+            mark = "  ← NVUEFI-Unlocker" if idx == fw.get("our_pos") else ""
+            L.append(f"  启动顺序[{idx}] {nm}{mark}")
+        if fw.get("our_pos", -1) < 0:
+            L.append("  ⚠ 启动顺序里没有 NVUEFI-Unlocker 启动项")
+        elif fw.get("our_pos", -1) > 0:
+            L.append(f"  ⚠ NVUEFI-Unlocker 不在第一位（第 {fw['our_pos'] + 1} 位）")
+    else:
+        L.append("  启动顺序：读取失败（" + (fw.get("error") or "未知") + "）")
+    if log.get("exists"):
+        L.append(f"loader.log：存在（{log['size']} 字节，写入于 {log['mtime_str']}）")
+        L.append(f"  判定：{log.get('summary') or '--'}")
+        if log.get("after_deploy") is False:
+            L.append("  ⚠ loader.log 早于部署时间：部署后的重启没有运行解锁器")
+        for kl in log.get("key_lines") or []:
+            L.append("  │ " + kl[:300])
+        if log.get("tail"):
+            L.append("  loader.log 末尾 12 行：")
+            for tl in log["tail"][-12:]:
+                L.append("    " + tl[:240])
+    else:
+        L.append(f"loader.log：不存在（{log.get('path') or (bd.get('letter') or 'NVUEFI:') + chr(92) + 'loader.log'}）")
+        if mode in ("tool", "manual"):
+            L.append("  → 说明上次重启时解锁器（EFI 程序）没有执行；此时显卡上没有任何写入。")
+    return L
+
+
 def smi_snapshot():
     """nvidia-smi 实时快照（温度/功耗/频率/占用）；失败返回空串。"""
     q = "temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem,utilization.gpu"
@@ -855,30 +1242,98 @@ param([int]$SizeMB = 512)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 function Emit([string]$k, [string]$v) { Write-Output ($k + '=' + $v) }
+function Run-Dp([string]$txt) {
+  $f = Join-Path $env:TEMP ('nvu_dp_' + [guid]::NewGuid().ToString('N') + '.txt')
+  Set-Content -Path $f -Value $txt -Encoding ASCII -Force
+  $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  $o = ''
+  try { $o = (& diskpart.exe /s $f 2>&1 | Out-String) } catch { $o = [string]$_.Exception.Message }
+  $ErrorActionPreference = $old
+  Remove-Item $f -ErrorAction SilentlyContinue
+  return $o
+}
+function Dp-Tail([string]$o) {
+  if (-not $o) { return '' }
+  return (($o -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^(Microsoft DiskPart|Copyright|On computer|DISKPART>)' } | Select-Object -Last 3) -join ' / ')
+}
+$script:VolMap = @{}
+function Add-Vol($letter, $fs, $free, $size, $label, [string]$src) {
+  $L = ([string]$letter).Trim().TrimEnd(':').ToUpper()
+  if ($L.Length -ne 1) { return }
+  if (-not $script:VolMap.ContainsKey($L)) {
+    $script:VolMap[$L] = [pscustomobject]@{ Letter=$L; FileSystem=''; Free=[int64]0; Size=[int64]0; Label=''; Source='' }
+  }
+  $o = $script:VolMap[$L]
+  if ($fs -and -not $o.FileSystem) { $o.FileSystem = ([string]$fs).Trim() }
+  if ($label -and -not $o.Label) { $o.Label = ([string]$label).Trim() }
+  try { if ($null -ne $free -and [int64]$free -gt $o.Free) { $o.Free = [int64]$free } } catch {}
+  try { if ($null -ne $size -and [int64]$size -gt $o.Size) { $o.Size = [int64]$size } } catch {}
+  if ($o.Source -notmatch ($src + ',')) { $o.Source = $o.Source + $src + ',' }
+}
 function Get-FixedVols {
-  $out = @()
+  $script:VolMap = @{}
+  # 1) .NET DriveInfo：不依赖 WMI / Storage 模块
   try {
-    foreach ($d in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
-      $out += [pscustomobject]@{
-        Letter = ([string]$d.DeviceID).TrimEnd(':'); FileSystem = [string]$d.FileSystem
-        Free = [int64]$d.FreeSpace; Size = [int64]$d.Size; Label = [string]$d.VolumeName }
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+      try {
+        if ($d.DriveType -eq [System.IO.DriveType]::Fixed -and $d.IsReady) {
+          Add-Vol $d.Name $d.DriveFormat $d.AvailableFreeSpace $d.TotalSize $d.VolumeLabel 'net'
+        }
+      } catch {}
     }
   } catch {}
-  if (-not $out) {
-    try {
-      foreach ($d in @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
-        $out += [pscustomobject]@{
-          Letter = ([string]$d.DeviceID).TrimEnd(':'); FileSystem = [string]$d.FileSystem
-          Free = [int64]$d.FreeSpace; Size = [int64]$d.Size; Label = [string]$d.VolumeName }
-      }
-    } catch {}
-  }
-  return $out
+  # 2) Win32_Volume
+  try {
+    foreach ($d in @(Get-CimInstance Win32_Volume -ErrorAction Stop)) {
+      try {
+        if ($d.DriveLetter -and [int]$d.DriveType -eq 3) {
+          Add-Vol $d.DriveLetter $d.FileSystem $d.FreeSpace $d.Capacity $d.Label 'vol'
+        }
+      } catch {}
+    }
+  } catch {}
+  # 3) Win32_LogicalDisk（CIM 与旧 WMI）
+  try {
+    foreach ($d in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
+      try { Add-Vol $d.DeviceID $d.FileSystem $d.FreeSpace $d.Size $d.VolumeName 'cim' } catch {}
+    }
+  } catch {}
+  try {
+    foreach ($d in @(Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
+      try { Add-Vol $d.DeviceID $d.FileSystem $d.FreeSpace $d.Size $d.VolumeName 'wmi' } catch {}
+    }
+  } catch {}
+  # 4) Get-PSDrive
+  try {
+    foreach ($d in @(Get-PSDrive -PSProvider FileSystem -ErrorAction Stop)) {
+      try {
+        if ($d.Name.Length -eq 1 -and $null -ne $d.Free) {
+          $sz = [int64]0
+          if ($null -ne $d.Used) { $sz = [int64]$d.Free + [int64]$d.Used }
+          Add-Vol $d.Name '' $d.Free $sz '' 'psd'
+        }
+      } catch {}
+    }
+  } catch {}
+  return @($script:VolMap.Values | Sort-Object Letter)
 }
 function Get-FreeLetter {
   $used = @{}
-  try { foreach ($d in @(Get-CimInstance Win32_LogicalDisk -ErrorAction SilentlyContinue)) { $used[([string]$d.DeviceID).TrimEnd(':')] = $true } } catch {}
-  foreach ($L in @('X','Y','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F')) { if (-not $used.ContainsKey($L)) { return $L } }
+  try {
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+      try {
+        $L = ([string]$d.Name).Replace('\', '').Replace(':', '').ToUpper()
+        if ($L.Length -eq 1) { $used[$L] = $true }
+      } catch {}
+    }
+  } catch {}
+  foreach ($L in @('X','Y','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F')) {
+    if (-not $used.ContainsKey($L)) {
+      $exists = $false
+      try { $exists = Test-Path ($L + ':\') } catch {}
+      if (-not $exists) { return $L }
+    }
+  }
   return $null
 }
 function Resolve-PartIds([string]$dl) {
@@ -888,37 +1343,59 @@ function Resolve-PartIds([string]$dl) {
   } catch {}
   try {
     $ld = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $dl + ":'") -ErrorAction Stop
-    $part = Get-CimAssociatedInstance -InputObject $ld -ResultClassName Win32_DiskPartition -ErrorAction Stop | Select-Object -First 1
-    if ($part) { return @{ Disk = [string]$part.DiskIndex; Part = [string]($part.Index + 1) } }
+    if ($ld) {
+      $part = Get-CimAssociatedInstance -InputObject $ld -ResultClassName Win32_DiskPartition -ErrorAction Stop | Select-Object -First 1
+      if ($part) { return @{ Disk = [string]$part.DiskIndex; Part = [string]([int]$part.Index + 1) } }
+    }
   } catch {}
   return $null
 }
 try {
   $vols = @(Get-FixedVols)
-  # 1) reuse existing NVUEFI partition
-  $nv = $vols | Where-Object { $_.Label -eq 'NVUEFI' -and $_.FileSystem -eq 'FAT32' } | Select-Object -First 1
+  # 1) 复用已有 NVUEFI 分区（按卷标，或退而按根目录里已有 EFI\BOOT\BOOTX64.EFI 的小 FAT32 卷）
+  $nv = $null
+  foreach ($v in $vols) {
+    if ($v.Label -eq 'NVUEFI' -and $v.FileSystem -eq 'FAT32') { $nv = $v; break }
+  }
+  if (-not $nv) {
+    foreach ($v in $vols) {
+      if ($v.FileSystem -eq 'FAT32' -and $v.Size -gt 0 -and $v.Size -lt 2GB) {
+        try { if (Test-Path ($v.Letter + ':\EFI\BOOT\BOOTX64.EFI')) { $nv = $v; break } } catch {}
+      }
+    }
+  }
   if ($nv) {
     $ids = Resolve-PartIds $nv.Letter
     Emit 'RESULT' 'REUSE'
     Emit 'LETTER' $nv.Letter
-    if ($ids) { Emit 'DISKN' $ids.Disk; Emit 'PARTN' $ids.Part }
+    if ($ids) { if ($ids.Disk) { Emit 'DISKN' $ids.Disk }; if ($ids.Part) { Emit 'PARTN' $ids.Part } }
     exit 0
   }
   $need = [int64]$SizeMB * 1MB
   $pad = [int64]256 * 1MB
-  $cands = @($vols | Where-Object { $_.FileSystem -eq 'NTFS' -and $_.Free -gt ($need + $pad) -and $_.Size -gt ($need + $pad) } | Sort-Object Free -Descending)
   $errs = @()
-  if (-not $cands) {
-    if ($vols.Count -eq 0) { $errs += 'volume enumeration failed (CIM/WMI returned no fixed drives)' }
-    foreach ($v in $vols) {
-      $errs += ("{0}: {1} free={2:N2}GB size={3:N1}GB" -f $v.Letter, $v.FileSystem, ($v.Free / 1GB), ($v.Size / 1GB))
+  # 2) 候选盘符：枚举到的 NTFS 卷（已知剩余空间大的排前）+ 直接探测 C..L 盘符（枚举失败时也不影响）
+  $cands = @()
+  $seen = @{}
+  $good = @($vols | Where-Object { $_.FileSystem -eq 'NTFS' -and $_.Free -gt ($need + $pad) } | Sort-Object Free -Descending)
+  $rest = @($vols | Where-Object { $_.FileSystem -eq 'NTFS' } | Sort-Object Letter)
+  foreach ($v in @($good + $rest)) {
+    if (-not $seen.ContainsKey($v.Letter)) { $seen[$v.Letter] = $true; $cands += $v.Letter }
+  }
+  foreach ($L in @('C','D','E','F','G','H','I','J','K','L')) {
+    if (-not $seen.ContainsKey($L)) {
+      $okp = $false
+      try { $okp = Test-Path ($L + ':\') } catch {}
+      if ($okp) { $seen[$L] = $true; $cands += $L }
     }
   }
-  foreach ($c in $cands) {
-    $dl = $c.Letter
+  foreach ($v in $vols) {
+    $errs += ("{0}: {1} free={2:N2}GB size={3:N1}GB [{4}]" -f $v.Letter, $v.FileSystem, ($v.Free / 1GB), ($v.Size / 1GB), $v.Source.Trim(','))
+  }
+  foreach ($dl in $cands) {
     $letter = Get-FreeLetter
-    if (-not $letter) { $errs += 'no free drive letter'; continue }
-    # ---- method A: Storage cmdlets (Get-Partition / Resize-Partition / Format-Volume)
+    if (-not $letter) { $errs += 'no free drive letter available'; break }
+    # ---- 方法 A：Storage cmdlets（Get-Partition / Resize-Partition / Format-Volume）
     $didShrink = $false
     $np = $null
     $errA = ''
@@ -937,8 +1414,6 @@ try {
       Emit 'DISKN' ([string]$np.DiskNumber)
       Emit 'PARTN' ([string]$np.PartitionNumber)
       Emit 'SRC_LETTER' $dl
-      Emit 'SRC_DISKN' ([string]$p.DiskNumber)
-      Emit 'SRC_PARTN' ([string]$p.PartitionNumber)
       Emit 'METHOD' 'storage'
       exit 0
     } catch {
@@ -946,42 +1421,35 @@ try {
       if ($np) { try { Remove-Partition -DiskNumber $np.DiskNumber -PartitionNumber $np.PartitionNumber -Confirm:$false -ErrorAction SilentlyContinue } catch {} }
       if ($didShrink) { try { $mx = (Get-PartitionSupportedSize -DriveLetter $dl).SizeMax; Resize-Partition -DriveLetter $dl -Size $mx -ErrorAction SilentlyContinue } catch {} }
     }
-    # ---- method B: diskpart fallback (independent of the Storage PowerShell module)
-    $dpFile = Join-Path $env:TEMP ('nvu_dp_' + [guid]::NewGuid().ToString('N') + '.txt')
+    # ---- 方法 B：diskpart（不依赖 Storage 模块 / WMI，对文件系统未知的盘也直接尝试）
     $dpOut = ''
     try {
       $dpTxt = "select volume=$dl`r`nshrink desired=$SizeMB minimum=$SizeMB`r`ncreate partition primary size=$SizeMB`r`nformat fs=fat32 quick label=NVUEFI`r`nassign letter=$letter`r`nexit`r`n"
-      Set-Content -Path $dpFile -Value $dpTxt -Encoding ASCII -Force
-      $oldEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-      $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String)
-      $ErrorActionPreference = $oldEap
-      Remove-Item $dpFile -ErrorAction SilentlyContinue
-      Start-Sleep -Milliseconds 800
-      $chk = @(Get-FixedVols) | Where-Object { $_.Letter -eq $letter -and $_.Label -eq 'NVUEFI' } | Select-Object -First 1
-      if ($chk) {
+      $dpOut = Run-Dp $dpTxt
+      Start-Sleep -Milliseconds 900
+      $okNew = $false
+      try {
+        if (Test-Path ($letter + ':\')) {
+          $pf = Join-Path ($letter + ':\') 'nvu_probe.tmp'
+          Set-Content -Path $pf -Value 'ok' -Encoding ASCII -Force -ErrorAction Stop
+          Remove-Item $pf -Force -ErrorAction SilentlyContinue
+          $okNew = $true
+        }
+      } catch { $okNew = $false }
+      if ($okNew) {
         $ids = Resolve-PartIds $letter
         Emit 'RESULT' 'CREATED'
         Emit 'LETTER' ([string]$letter)
-        if ($ids) { Emit 'DISKN' $ids.Disk; Emit 'PARTN' $ids.Part }
+        if ($ids) { if ($ids.Disk) { Emit 'DISKN' $ids.Disk }; if ($ids.Part) { Emit 'PARTN' $ids.Part } }
         Emit 'SRC_LETTER' $dl
         Emit 'METHOD' 'diskpart'
         exit 0
       }
-      # best-effort rollback: remove new partition if present, extend source back
-      $rb1 = Join-Path $env:TEMP ('nvu_rb1_' + [guid]::NewGuid().ToString('N') + '.txt')
-      Set-Content -Path $rb1 -Value "select volume=$letter`r`ndelete partition override`r`nexit`r`n" -Encoding ASCII -Force
-      $oldEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-      & diskpart.exe /s $rb1 2>&1 | Out-Null
-      Remove-Item $rb1 -ErrorAction SilentlyContinue
-      $rb2 = Join-Path $env:TEMP ('nvu_rb2_' + [guid]::NewGuid().ToString('N') + '.txt')
-      Set-Content -Path $rb2 -Value "select volume=$dl`r`nextend`r`nexit`r`n" -Encoding ASCII -Force
-      & diskpart.exe /s $rb2 2>&1 | Out-Null
-      $ErrorActionPreference = $oldEap
-      Remove-Item $rb2 -ErrorAction SilentlyContinue
-      $tail = ($dpOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^(Microsoft DiskPart|Copyright|On computer|DISKPART>)' } | Select-Object -Last 3) -join ' / '
-      $errs += ($dl + ': storage=[' + $errA + '] diskpart=[' + $tail + ']')
+      # 尽力回滚：删掉半成品分区并扩回源分区
+      [void](Run-Dp ("select volume=$letter`r`ndelete partition override`r`nexit`r`n"))
+      [void](Run-Dp ("select volume=$dl`r`nextend`r`nexit`r`n"))
+      $errs += ($dl + ': storage=[' + $errA + '] diskpart=[' + (Dp-Tail $dpOut) + ']')
     } catch {
-      Remove-Item $dpFile -ErrorAction SilentlyContinue
       $errs += ($dl + ': storage=[' + $errA + '] diskpart=[' + $_.Exception.Message + ']')
     }
   }
@@ -1280,20 +1748,21 @@ class DeployWorker(QThread):
             self.log(f"    已新建分区 {kv.get('LETTER')}:（磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），从 {kv.get('SRC_LETTER')}: 尾部压缩 512 MB。")
             stick_created = True
         else:
-            detail = kv.get("DETAIL") or (out + err).strip()[-400:]
+            detail = kv.get("DETAIL") or (out + err).strip()[-600:]
             raise RuntimeError(
                 f"创建 NVUEFI 分区失败（{res or '未知错误'}）：{detail}\n"
-                "分区只需 512 MB（解锁载荷约 70 MB）。请确认至少有一个 NTFS 固定磁盘分区剩余空间 ≥ 1 GB 且可压缩：\n"
-                "· 清理磁盘空间（回收站、临时文件、休眠文件 powercfg /h off、缩小虚拟内存）后重试；\n"
-                "· 若磁盘有多个分区，可把其它 NTFS 分区腾出 ≥ 1 GB 空闲空间；\n"
-                "· 或在“磁盘管理”中对 C: 执行“压缩卷”确认可压缩空间后重试。")
+                "分区只需 512 MB（解锁载荷约 70 MB）。工具会依次尝试压缩所有 NTFS 固定分区，但每个盘都未能腾出空间。\n"
+                "请任选其一处理后重试：\n"
+                "· 清理磁盘：清空回收站、删除临时文件；管理员命令行执行 powercfg /h off 释放休眠文件 hiberfil.sys；\n"
+                "· 若磁盘有多个分区，把其它 NTFS 分区腾出 ≥ 1 GB 空闲空间；\n"
+                "· 在“磁盘管理”里对 C: 右键“压缩卷”看最大可压缩量，若为 0 说明碎片/不可移动文件占满了尾部空间。")
         letter = kv.get("LETTER", "").strip().rstrip(":") + ":"
         dst = Path(letter + "\\")
         if not dst.is_dir():
             raise RuntimeError(f"分区 {letter} 不可访问。")
 
         # ---- 2. build usbroot with make-usbroot.ps1
-        self.log("▶ [2/5] 调用 nv-uefi-unlocker/make-usbroot.ps1 生成解锁载荷（从本机驱动提取固件，首次约 1~3 分钟）...")
+        self.log("▶ [2/5] 调用 nv-uefi-unlocker/make-usbroot.ps1 生成解锁载荷（从本机驱动提取固件，约 20~60 秒）...")
         build = WORK_DIR / "build"
         if build.exists():
             shutil.rmtree(build, ignore_errors=True)
@@ -1305,14 +1774,38 @@ class DeployWorker(QThread):
         # 始终生成全家族载荷（tu10x + tu11x + ga102 + ad102）：同一 NVUEFI 分区可在
         # GTX 16 / RTX 20 / 30 / 40 任意一张卡上使用，loader 按卡的家族自动选择资产。
         self.log("    -Family all：生成 GTX 16 / RTX 20 / RTX 30 / RTX 40 全家族载荷（loader 按显卡家族自动选择）")
+        inp = build / "inputs"
+        cached = []
+        for nm in ("NVIDIA-kernel-module-source-610.43.03.tar.xz", "gsp_rm_boot_dbg.bin"):
+            fp = inp / nm
+            if fp.is_file() and fp.stat().st_size > 0:
+                cached.append(f"{nm}（{fp.stat().st_size / 1048576:.2f} MB）")
+        if cached:
+            self.log("    离线输入已随包附带，校验哈希后直接使用、不联网下载：" + "、".join(cached))
+        else:
+            self.log("    提示：未随包找到 inputs/ 离线输入，首次需联网下载约 26 MB 的 NVIDIA 内核模块源码包（网速慢时可能数分钟）；"
+                     "可把该文件放到 nv-uefi-unlocker\\inputs\\ 后重试。")
         args = ["-Family", "all", "-NoInstallPrompt", "-AutoRun", str(self.auto_run), "-ChainTarget", "windows"]
+        tail_lines = []
+
+        def _on_build_line(line):
+            s = ANSI_RE.sub("", line).strip()
+            if not s:
+                return
+            tail_lines.append(s)
+            del tail_lines[:-60]
+            self.log("    │ " + (s if len(s) <= 240 else s[:237] + "..."))
+
         try:
-            rc, out, err = run_ps_file(build / "make-usbroot.ps1", args, cwd=build, timeout=1200)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("make-usbroot.ps1 运行超时（20 分钟）。")
+            rc, out_text, timed_out = run_ps_file_stream(build / "make-usbroot.ps1", args, cwd=build,
+                                                         timeout=900, on_line=_on_build_line)
+        except Exception as e:
+            raise RuntimeError(f"make-usbroot.ps1 启动失败：{e}")
+        if timed_out:
+            raise RuntimeError("make-usbroot.ps1 运行超时（15 分钟未结束）。最后几行输出：\n" + "\n".join(tail_lines[-8:]))
         usbroot = build / "usbroot"
         if not (usbroot / "tx.ini").is_file():
-            tail = (out + "\n" + err).strip()[-1200:]
+            tail = "\n".join(tail_lines[-15:]) or out_text[-1200:]
             raise RuntimeError("make-usbroot.ps1 未生成 usbroot 载荷（退出码 %s）。\n%s" % (rc, tail))
         self.log("    usbroot 生成完成：" + ", ".join(sorted(p.name for p in usbroot.iterdir() if p.is_file())[:8]) + " ...")
 
@@ -1632,14 +2125,55 @@ QScrollBar::handle:vertical { background: #2b3d5c; border-radius: 4px; min-heigh
 
 CELL_STYLES = {
     "ON": "background:#0f261c; border:1px solid #1f8a53; color:#86efac;",
-    "OFF": "background:#4a2c0a; border:1px solid #f59e0b; color:#fde68a;",
+    # Turing（GTX 16 / RTX 20）的 OFF：被熔丝关闭但健康可回收，开核时由 tpc_unlock = all-off 点亮
+    "OFF": "background:#4a2c0a; border:1px solid #f59e0b; color:#fde68a; font-size:11px;",
+    # 非 Turing 家族（RTX 30/40）的 OFF：出厂熔丝屏蔽，本家族不回收 TPC，用虚线与“可回收”的琥珀色区分
+    "OFF_FIX": "background:#33241a; border:1px dashed #b45309; color:#e2c08c; font-size:11px;",
+    # DEF/CP 映射不可读的行：OFF 无法判定是否健康，单独用灰蓝虚线，不能当作可回收
+    "OFF_UNK": "background:#242b38; border:1px dashed #64748b; color:#cbd5e1; font-size:11px;",
     "DEF": "background:#4c1414; border:1px solid #ef4444; color:#fecaca;",
     "REC": "background:#3b2f4a; border:1px solid #a78bfa; color:#ddd6fe;",
     "UNK": "background:#1c2637; border:1px solid #475569; color:#94a3b8;",
 }
-CELL_TEXT = {"ON": "ON", "OFF": "OFF", "DEF": "DEF", "REC": "REC", "UNK": "??"}
-CELL_TIP = {"ON": "已启用 · 2 SM", "OFF": "被熔丝关闭 · 健康可回收", "DEF": "缺陷位 · 受保护",
-            "REC": "RECONF 屏蔽", "UNK": "未知"}
+CELL_TEXT = {"ON": "ON", "OFF": "OFF·可回收", "OFF_FIX": "OFF·出厂", "OFF_UNK": "OFF·未判",
+             "DEF": "DEF", "REC": "REC", "UNK": "??"}
+CELL_TIP = {"ON": "已启用 · 2 SM", "OFF": "被熔丝关闭 · 健康可回收（开核后点亮）",
+            "OFF_FIX": "出厂熔丝屏蔽 · 本家族不回收 TPC", "OFF_UNK": "DEF/CP 映射不可读（无法判定是否健康）",
+            "DEF": "缺陷位 · 受保护", "REC": "RECONF 屏蔽", "UNK": "未知"}
+
+
+def matrix_cell_view(d, row, ci, tok):
+    """矩阵单元格显示键与 tooltip。
+
+    OFF 分三态：
+      · OFF（Turing，GTX 16 / RTX 20）—— 被熔丝关闭但健康可回收，开核由 tpc_unlock = all-off 点亮；
+      · OFF_FIX（RTX 30 / 40，上游不写 tpc_unlock / gpc_unlock）—— 出厂屏蔽，本家族不回收；
+      · OFF_UNK（DEF/CP 映射不可读行）—— 无法判定是否健康，不计入可回收。
+    """
+    fam = FAMILIES.get((d or {}).get("family") or "") or {}
+    tpc_ok = bool(fam.get("tpc_unlock"))
+    series = fam.get("series") or "本家族"
+    name = row.get("name", "?")
+    if tok == "OFF":
+        if row.get("unmapped"):
+            shown = "OFF_UNK"
+        elif tpc_ok:
+            shown = "OFF"
+        else:
+            shown = "OFF_FIX"
+    else:
+        shown = tok
+    tip = f"{name}.TPC{ci} · {CELL_TIP.get(shown, '')}"
+    if row.get("unmapped"):
+        tip = f"{name}.TPC{ci} · DEF/CP 映射不可读（无法判定是否健康）"
+    elif row.get("gpc_disabled"):
+        tip = f"{name}.TPC{ci} · 整组 GPC 关闭（GPC disabled）"
+        tip += " · 健康可回收（gpc_unlock = all-off 两段式）" if tpc_ok else " · 出厂屏蔽，本家族不回收 TPC"
+    elif shown == "OFF_FIX":
+        tip = f"{name}.TPC{ci} · 出厂熔丝屏蔽（{series} 不回收 TPC，核心数保持出厂规格）"
+    elif shown == "OFF":
+        tip = f"{name}.TPC{ci} · 被熔丝关闭 · 健康可回收（开核后由 tpc_unlock 点亮）"
+    return shown, tip
 
 
 PILL_STYLES = {
@@ -1677,6 +2211,8 @@ class MainWindow(QMainWindow):
         self.busy = False
         self.busy_kind = ""
         self.deploy_info = {"mode": "none"}
+        self.boot_diag = {}
+        self._diag_compact = False
         self._busy_t0 = 0.0
         self.log_expanded = False
         self._tick = QTimer(self)
@@ -2021,10 +2557,13 @@ class MainWindow(QMainWindow):
                 w.setParent(None)
                 w.deleteLater()
 
-    def _set_dense(self, dense):
+    def _set_dense(self, dense, ultra=False):
         """矩阵行很多（如 AD102 12 行）时收紧外层间距，保证 1080p 一屏仍无滚动条。"""
         try:
-            if dense:
+            if dense and ultra:
+                self._outer.setSpacing(4)
+                self._outer.setContentsMargins(22, 4, 22, 4)
+            elif dense:
                 self._outer.setSpacing(5)
                 self._outer.setContentsMargins(22, 6, 22, 6)
             else:
@@ -2070,10 +2609,16 @@ class MainWindow(QMainWindow):
         self._clear_grid()
         nrows = len(d["matrix"])
         nmax = max(len(r["cells"]) for r in d["matrix"])
-        # GPC 行多（如 GA102 7 行、AD102 12 行）时压缩单元格高度，保证 1080p 一屏仍无滚动条
+        # GPC 行多（如 GA102 7 行、AD102 12 行）时压缩单元格高度，保证 1080p 一屏仍无滚动条；
+        # 结论卡片带诊断提示（_diag_compact）时对 7 行以上矩阵再收紧一档。
+        dc = bool(getattr(self, "_diag_compact", False))
         cell_h = 30 if nrows <= 6 else (25 if nrows <= 8 else (22 if nrows <= 9 else 18))
-        self.grid.setVerticalSpacing(2 if nrows > 9 else (4 if nrows > 6 else 5))
-        self._set_dense(nrows > 9)
+        if dc and nrows > 9:
+            self.grid.setVerticalSpacing(1)
+            self._set_dense(True, ultra=True)
+        else:
+            self.grid.setVerticalSpacing(2 if nrows > 9 else (4 if nrows > 6 else 5))
+            self._set_dense(nrows > 9 or (dc and nrows >= 7))
         for c in range(nmax):
             h = QLabel(f"TPC{c}")
             h.setAlignment(Qt.AlignCenter)
@@ -2083,6 +2628,9 @@ class MainWindow(QMainWindow):
         h.setAlignment(Qt.AlignCenter)
         h.setStyleSheet("color:#6b7f9b; font-size:11px; font-weight:600;")
         self.grid.addWidget(h, 0, nmax + 2)
+        fam_ui = FAMILIES.get(d.get("family") or "") or {}
+        fixed_off = 0
+        reclaim_off = 0
         for gi, r in enumerate(d["matrix"]):
             rl = QLabel(r["name"], objectName="rowtag")
             self.grid.addWidget(rl, gi + 1, 0)
@@ -2094,16 +2642,16 @@ class MainWindow(QMainWindow):
                     self.grid.addWidget(blank, gi + 1, ci + 1)
                     continue
                 tok = r["cells"][ci]
-                cell = QLabel(CELL_TEXT.get(tok, "??"), objectName="cell")
+                shown, tip = matrix_cell_view(d, r, ci, tok)
+                if shown == "OFF_FIX":
+                    fixed_off += 1
+                elif shown == "OFF":
+                    reclaim_off += 1
+                cell = QLabel(CELL_TEXT.get(shown, "??"), objectName="cell")
                 cell.setAlignment(Qt.AlignCenter)
                 cell.setFixedHeight(cell_h)
                 cell.setMinimumWidth(96 if nmax <= 4 else 80)
-                cell.setStyleSheet(CELL_STYLES.get(tok, CELL_STYLES["UNK"]) + "border-radius:7px;")
-                tip = f"{r['name']}.TPC{ci} · {CELL_TIP.get(tok, '')}"
-                if r.get("gpc_disabled"):
-                    tip = f"{r['name']}.TPC{ci} · 整组 GPC 关闭（GPC disabled）"
-                elif r.get("unmapped"):
-                    tip = f"{r['name']}.TPC{ci} · DEF/CP 映射不可读（无法判定是否健康）"
+                cell.setStyleSheet(CELL_STYLES.get(shown, CELL_STYLES["UNK"]) + "border-radius:7px;")
                 cell.setToolTip(tip)
                 self.grid.addWidget(cell, gi + 1, ci + 1)
             cnt = QLabel(f"{r['active']} / {len(r['cells'])} TPC", objectName="rowtag")
@@ -2114,8 +2662,12 @@ class MainWindow(QMainWindow):
         for c in range(1, nmax + 1):
             self.grid.setColumnStretch(c, 1)
         lay = d.get("layout") or f"{d.get('gpc_n', '?')} GPC × {d.get('tpc_n', '?')} TPC × 2 SM"
-        self.lbl_matrix_note.setText(
-            f"芯片 {d.get('die', '?')} · 满 die {lay} = {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM")
+        note = f"芯片 {d.get('die', '?')} · 满 die {lay} = {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM"
+        if fixed_off:
+            note += " · OFF·出厂＝出厂屏蔽，不回收 TPC"
+        elif reclaim_off:
+            note += " · OFF·可回收＝开核后点亮"
+        self.lbl_matrix_note.setText(note)
 
     # ---------- helpers
     def logline(self, s, ts=True):
@@ -2240,6 +2792,15 @@ class MainWindow(QMainWindow):
             live = (self.lbl_live.text() or "").strip()
             if live and self.lbl_live.isVisible():
                 ap(f"  [实时状态] {live}")
+            try:
+                bd_lines = boot_diag_report_lines(getattr(self, "boot_diag", None), unlocked=bool(d.get("unlocked")))
+            except Exception:
+                bd_lines = []
+            if bd_lines:
+                ap("")
+                ap("[开机解锁诊断]")
+                for ln in bd_lines:
+                    ap("  " + ln)
             ap("")
         ap("[运行日志]")
         ap(self.log.toPlainText())
@@ -2427,10 +2988,22 @@ class MainWindow(QMainWindow):
             self.deploy_info = detect_deployment()
         except Exception:
             self.deploy_info = {"mode": "none"}
+        try:
+            self.boot_diag = deploy_diagnostics(self.deploy_info)
+        except Exception:
+            self.boot_diag = {}
         kind, title, detail, ckey = classify(d)
+        hint = ""
         if kind == "done" and self.deploy_info.get("mode") == "none":
             detail += ("\n未检测到本机开机自动部署（当前解锁可能来自一次性启动或手工部署）；"
                        "可点“重新部署（修复启动项）”写入每次开机自动开核。")
+        elif kind != "done":
+            try:
+                hint = boot_diag_hint(self.boot_diag, unlocked=bool(d.get("unlocked")))
+            except Exception:
+                hint = ""
+            detail += hint
+        self._diag_compact = bool(hint)  # 有诊断提示时收紧排版，保证 1080p 仍无滚动条
         self.kind = kind
         if "perf" not in d:
             d["perf"] = perf_position(d)
@@ -2501,6 +3074,11 @@ class MainWindow(QMainWindow):
         p = d.get("perf") or {}
         if p.get("ok"):
             self.logline(f"性能定位：约等于 {p['equiv']} · {p['pct']}% 状态（{p['sm']}/{p['sm_full']} SM · {p['cuda']} CUDA · 满血度 {p['filled']}%）")
+        try:
+            for ln in boot_diag_log_lines(self.boot_diag, unlocked=bool(d.get("unlocked"))):
+                self.logline(ln)
+        except Exception:
+            pass
         QTimer.singleShot(0, self._fit_window_height)
 
     # ---------- unlock
@@ -2591,6 +3169,7 @@ class MainWindow(QMainWindow):
     def on_deploy_done(self, st):
         self._set_busy(False)
         self.kind = "deployed"
+        self.boot_diag = {}
         self.btn_unlock.setEnabled(False)
         self._pill("can", "● 部署完成，等待重启")
         self.concl_title.setText("✔ 开核已部署完成 —— 请重启电脑")
@@ -2608,7 +3187,9 @@ class MainWindow(QMainWindow):
         self.concl_body.setText(
             "所有文件与启动项已写入。现在需要【重启】（不要用关机再开机，也别按睡眠）。\n"
             "重启时屏幕会短暂显示解锁器的版本画面并倒计时 5 秒（按任意键可中止），随后自动进入 Windows。\n"
-            + expect)
+            + expect +
+            "\n重启后如仍显示未开核，请再点一次“重新检查”：程序会读取 NVUEFI 分区里的 loader.log 与固件启动顺序，"
+            "判断是启动项没生效、解锁器没处理本卡，还是进系统后被清除。")
         self.concl_body.setStyleSheet("color:#cbd5e1;")
         self.ccard.setStyleSheet("QFrame#card { background:#0f2b1c; border:1px solid #22c55e; border-radius:12px; }")
         self._refresh_static()
