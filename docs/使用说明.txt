@@ -1,5 +1,5 @@
 ============================================================
-  NV 开核工具 (NvUnlockTool) v1.3.7  使用说明
+  NV 开核工具 (NvUnlockTool) v1.3.8  使用说明
 ============================================================
 
 一、这是什么
@@ -307,6 +307,18 @@
       多路取值，并以“新盘符可写”为成功判据，不再因读不到容量提前放弃。
     · 若等了 10 分钟仍未结束：会报“创建 NVUEFI 临时启动分区超时”，重启 Windows 后重试，
       或按“手动兜底”建好分区后再点“重新部署（修复启动项）”即可。
+    · v1.3.8 修复“复制解锁器文件到 X: 时 [Errno 28] No space left on device（空间不足）”：
+      – 根因一（最常见）：带盘符的 EFI 系统分区（ESP，通常只有 100~300 MB）或别的 UEFI 启动盘
+        根目录也有 \EFI\BOOT\BOOTX64.EFI，旧版会把它误当成 NVUEFI 卷复用，写入约 70 MB 载荷时把卷
+        写满。现在复用前会识别并排除 ESP（GPT 类型 / Type=System），且卷上必须带本工具自己的标记
+        （tx.ini 或 nvuu-stick.json）才复用，不再只看 BOOTX64.EFI；新建卷也会校验卷标必须是 NVUEFI
+        才写入（盘符分配失败时不会误写到别的卷）。
+      – 根因二：旧的小 NVUEFI 分区（旧版可能只建了几十 MB）或卷上有上次残留占满空间。现在复用后
+        在复制新载荷前会自动清理本工具自己的旧载荷（EFI 目录、*.bin、tx.ini 等，其它文件不动；
+        第 2/3 步生成载荷失败时不会提前清空旧部署）；旧卷小于 192 MB 时
+        自动删除并新建 512 MB 分区替换；复制前按载荷实际大小检查目标卷剩余空间，不够或写到一半写满
+        都会直接给出中文处理步骤（磁盘管理 → 右键该分区 → 删除卷 → 回来点“重新部署”），不再是裸
+        Errno 28。
  7. 报“检测到安全启动已开启”：
     v1.3.1 起会弹窗拦截：安全启动开启时固件不加载未签名的解锁器。请重启进入 BIOS/UEFI 关闭
     Secure Boot，保存后再运行本工具开核。若选择“仍要部署”，文件虽会写入，但仍需关闭 Secure
@@ -318,13 +330,38 @@
     C:\ProgramData\NvUnlockTool\（state.json 保存注册表原值与分区信息；
     rearm_bootnext.cmd 是开机自检任务脚本；“还原”会读取并清理它们）。
     开机自检任务名：NvUnlockTool-RearmBootNext（计划任务，开机时以 SYSTEM 运行一次）。
-10. 其他：
+10. 开核时弹窗报 `[WinError 2] 系统找不到指定的文件。`（FileNotFoundError）：
+    · 含义：程序要调用的 Windows 系统工具（Windows PowerShell / bcdedit / shutdown 等）启动失败。
+      常见于安全软件拦截子进程、powershell.exe 被隔离或删除，或系统被精简/改动过（PATH 里没有
+      powershell.exe 也会这样）。
+    · v1.3.8 起：这些工具一律改用系统绝对路径调用（%SystemRoot%\System32\WindowsPowerShell\v1.0\
+      powershell.exe、System32\bcdedit.exe、shutdown.exe、schtasks.exe、diskpart.exe），不再依赖
+      PATH；仍找不到时改为弹中文说明（“无法启动 PowerShell（…）”“无法运行 bcdedit.exe…”）与处理步骤，
+      不再是裸的 WinError 2。
+    · 处理：① 在安全软件（电脑管家 / 360 / 火绒等）中放行本程序及其子进程（powershell.exe、bcdedit.exe）；
+      ② 检查 C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe 是否存在，被隔离就恢复；
+      ③ 重启电脑后再试；仍失败请把完整报错发给作者。
+11. 其他：
     · 需要 ReBAR 支持的主板才显示“已开启”，没有 ReBAR 不影响开核；
     · 唯一显卡直连显示器时，解锁过程屏幕闪烁/黑屏数秒属正常现象，请勿断电；
     · 多卡机器：本工具按“当前检查到的主卡”执行开核，但载荷是全家族通用资产。
 
 十、更新记录
 ------------------------------------------------------------
+  v1.3.8：修复“复制解锁器到 NVUEFI 分区时 No space left on device（Errno 28）”与
+          “开核时弹窗报 [WinError 2] 系统找不到指定的文件”：
+          · 复用旧分区不再误认 EFI 系统分区（ESP）或其它 UEFI 启动盘：卷上必须带本工具标记
+            （tx.ini / nvuu-stick.json）且不是 ESP（GPT 类型 / Type=System）；新建卷也验证卷标
+            为 NVUEFI 才写入（盘符分配失败不会再误写到别的卷）；
+          · 复用后在复制新载荷前自动清理本工具旧载荷（EFI 目录与 *.bin、tx.ini 等，不动其它文件；
+            第 2/3 步生成载荷失败不会提前清空旧部署）；旧 NVUEFI 卷 < 192 MB 时自动删除并新建 512 MB 分区替换；
+          · 复制前按实际载荷大小检查目标卷剩余空间，不足/写满时给出中文处理步骤（含“磁盘管理→
+            删除卷→重新部署”指引），不再出现裸 Errno 28；
+          · 系统工具改用绝对路径调用（%SystemRoot%\System32 下的 powershell.exe、bcdedit.exe、
+            shutdown.exe、schtasks.exe、diskpart.exe），不依赖 PATH；找不到时转为中文提示
+            （“无法启动 PowerShell…”“无法运行 bcdedit.exe…”），不再弹裸 WinError 2；
+          · 新增 tests/test_partition.py 第 6 节（ESP 保护、清理/容量报告、小卷自动替换、
+            空间预检、写满中文报错、找不到 PowerShell/bcdedit 的中文提示）。
   v1.3.7：修复“开核后无限重启、进不去系统”——
           · 修复“建立临时安装盘（NVUEFI 临时启动分区）建不出来”：候选门槛从空闲 > 768 MB
             放宽到 > 208 MB；分区尺寸按 512 → 448 → 384 → 320 → 256 → 192 MB 自动降级

@@ -224,4 +224,219 @@ finally:
     (M.find_ssdiag, M.find_make_script, M.is_admin, M.firmware_probe, M.run_ps_text,
      M.run_ps_file_stream, M.WORK_DIR, M.UNLOCKER_DIR) = orig
 
+print("PART 1-5 PASSED")
+
+# ------------------------------------------------ 6. 复用分区安全（ESP 误复用）/ 空间不足 / 找不到 PowerShell
+# 6a：PS_PARTITION 新能力：ESP 识别与排除、必须带本工具标记、清理旧载荷、容量/空闲报告、卷标校验
+has(ps, "Test-IsEsp", "Clear-OwnStick", "VOL_MB", "FREE_MB", "CLEANED", "Test-PartReady",
+    "nvuu-stick.json", msg="reuse safety")
+assert "EFI\\BOOT\\BOOTX64.EFI')) { $nv" not in ps, "old unsafe reuse (EFI loader only) still present"
+has(ps, "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "Test-PartReady $letter", msg="esp guid / created check")
+# REUSE 输出新字段
+has(ps, "Emit 'VOL_MB'", "Emit 'CLEANED'", "Emit 'LABEL'", msg="reuse emits")
+
+# 6b：系统工具按绝对路径定位（不依赖 PATH）
+pw = M.find_powershell()
+assert Path(pw).is_file() and "powershell" in pw.lower(), pw
+for nm in ("bcdedit.exe", "shutdown.exe", "schtasks.exe"):
+    pth = M._sys_tool(nm)
+    assert Path(pth).is_file() and os.path.isabs(pth), (nm, pth)
+
+# 6c：找不到 powershell → 可读中文（不再裸 [WinError 2]）
+orig_fp = M.find_powershell
+old_wd0 = M.WORK_DIR
+try:
+    M.find_powershell = lambda: r"Z:\nope\powershell.exe"
+    with tempfile.TemporaryDirectory() as td:
+        M.WORK_DIR = Path(td)
+        got = ""
+        try:
+            M.run_ps_text("Write-Output 1", timeout=10)
+        except RuntimeError as e:
+            got = str(e)
+        has(got, "无法启动 PowerShell", "找不到该程序", "WindowsPowerShell", "安全软件", msg="ps missing text")
+        got2 = ""
+        try:
+            M.run_ps_file_stream(Path(td) / "x.ps1", cwd=td, timeout=10)
+        except RuntimeError as e:
+            got2 = str(e)
+        has(got2, "无法启动 PowerShell", "安全软件", msg="ps missing stream")
+finally:
+    M.find_powershell = orig_fp
+    M.WORK_DIR = old_wd0
+
+# 6d：bcdedit 找不到 → 可读中文；DeployWorker 通用兜底把 FileNotFoundError 转中文
+orig_rh = M.run_hidden
+try:
+    def _nf(*a, **k):
+        raise FileNotFoundError(2, "系统找不到指定的文件。")
+    M.run_hidden = _nf
+    got = ""
+    try:
+        M.bcd(["/enum"])
+    except RuntimeError as e:
+        got = str(e)
+    has(got, "无法运行 bcdedit.exe", "安全软件", msg="bcd missing")
+finally:
+    M.run_hidden = orig_rh
+txt = M._friendly_deploy_error(FileNotFoundError("[WinError 2] 系统找不到指定的文件。"))
+has(txt, "WinError 2", "安全软件", "powershell", msg="friendly error")
+
+# 6e：DeployWorker 复用/空间检查
+import types as _types  # noqa: E402
+import shutil as _shutil  # noqa: E402
+
+sysdrive = ((Path(ROOT).drive or "C:").rstrip(":") or "C").upper()
+
+
+def _fake_stream_factory():
+    def _f(path, extra_args=None, cwd=None, timeout=1200, on_line=None):
+        usb = Path(cwd) / "usbroot"
+        (usb / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
+        (usb / "EFI" / "BOOT" / "BOOTX64.EFI").write_bytes(b"MZ" + b"\0" * 1024)
+        (usb / "tx.ini").write_text("chain_target = \\EFI\\Microsoft\\Boot\\bootmgfw.efi\n", encoding="utf-8")
+        return 0, "ok", False
+    return _f
+
+
+orig2 = (M.find_ssdiag, M.find_make_script, M.is_admin, M.firmware_probe, M.run_ps_text,
+         M.run_ps_file_stream, M.WORK_DIR, M.UNLOCKER_DIR, M.clean_stick_dir)
+orig_du = _shutil.disk_usage
+orig_cp = _shutil.copyfile
+try:
+    M.find_ssdiag = lambda: Path("dummy_ssdiag.exe")
+    M.find_make_script = lambda: Path("dummy_make.ps1")
+    M.is_admin = lambda: True
+    M.firmware_probe = fake_probe
+
+    # 6e1 旧小卷（96MB）：自动删卷 → 重建 512MB → 走到第 2 步（mock 失败）
+    with tempfile.TemporaryDirectory() as td:
+        ul = Path(td) / "nv-uefi-unlocker"
+        ul.mkdir()
+        (ul / "dummy.txt").write_text("x", encoding="utf-8")
+        M.UNLOCKER_DIR = ul
+        M.WORK_DIR = Path(td) / "work"
+        calls = []
+
+        def _ps_text_small(script, extra_args=None, cwd=None, timeout=300):
+            calls.append((script, [str(x) for x in (extra_args or [])]))
+            if script == M.PS_REMOVE_PARTITION:
+                return 0, "RESULT=REMOVED\nEXTEND=OK C\n", ""
+            if script == M.PS_PARTITION and sum(1 for c, _ in calls if c == M.PS_PARTITION) == 1:
+                return 0, (f"RESULT=REUSE\nLETTER={sysdrive}\nDISKN=1\nPARTN=4\nLABEL=NVUEFI\n"
+                           "VOL_MB=96\nFREE_MB=20\nCLEANED=3\n"), ""
+            return 0, f"RESULT=CREATED\nLETTER={sysdrive}\nDISKN=1\nPARTN=5\nSRC_LETTER={sysdrive}\nSIZE_MB=512\nMETHOD=diskpart\n", ""
+
+        M.run_ps_text = _ps_text_small
+        M.run_ps_file_stream = lambda *a, **k: (1, "boom", False)
+        w = M.DeployWorker("1e84", tpc_unlock=False, family="ga102")
+        wlogs = []
+        w.log = wlogs.append
+        got = None
+        try:
+            w._deploy()
+        except RuntimeError as e:
+            got = str(e)
+        assert got is not None, "should fail at step2"
+        seq = [("REMOVE" if c == M.PS_REMOVE_PARTITION else ("PARTITION")) for c, _ in calls]
+        eq(seq, ["PARTITION", "REMOVE", "PARTITION"], "small-volume replace sequence")
+        eq(calls[1][1][:6], ["-DiskNumber", "1", "-PartitionNumber", "4", "-Letter", sysdrive + ":"],
+           "remove args")
+        assert any("仅 96 MB" in x and "替换" in x for x in wlogs), wlogs
+        has(got, "make-usbroot.ps1 未生成 usbroot 载荷", msg="6e1 reached step2")
+
+    # 6e2 正常复用（512MB）：直接复用并在日志里显示容量，不删卷
+    with tempfile.TemporaryDirectory() as td:
+        ul = Path(td) / "nv-uefi-unlocker"
+        ul.mkdir()
+        (ul / "dummy.txt").write_text("x", encoding="utf-8")
+        M.UNLOCKER_DIR = ul
+        M.WORK_DIR = Path(td) / "work"
+        M.run_ps_text = lambda script, extra_args=None, cwd=None, timeout=300: (
+            0, f"RESULT=REUSE\nLETTER={sysdrive}\nDISKN=0\nPARTN=3\nLABEL=NVUEFI\nVOL_MB=512\nFREE_MB=430\nCLEANED=0\n", "")
+        M.run_ps_file_stream = lambda *a, **k: (1, "boom", False)
+        w = M.DeployWorker("1e84", tpc_unlock=False, family="ga102")
+        wlogs = []
+        w.log = wlogs.append
+        try:
+            w._deploy()
+        except RuntimeError:
+            pass
+        assert any("512 MB" in x and "直接复用" in x for x in wlogs), wlogs
+        assert not any("仅 " in x and "替换" in x for x in wlogs), wlogs
+
+    # 6e3 复用卷先清理旧载荷（7 项），随后剩余空间不足：复制前拦截并给中文指引
+    with tempfile.TemporaryDirectory() as td:
+        ul = Path(td) / "nv-uefi-unlocker"
+        ul.mkdir()
+        (ul / "dummy.txt").write_text("x", encoding="utf-8")
+        M.UNLOCKER_DIR = ul
+        M.WORK_DIR = Path(td) / "work"
+        M.run_ps_text = lambda script, extra_args=None, cwd=None, timeout=300: (
+            0, f"RESULT=REUSE\nLETTER={sysdrive}\nDISKN=0\nPARTN=3\nLABEL=NVUEFI\nVOL_MB=512\nFREE_MB=10\nCLEANED=0\n", "")
+        M.run_ps_file_stream = _fake_stream_factory()
+        M.clean_stick_dir = lambda dst: 7
+        _shutil.disk_usage = lambda p: _types.SimpleNamespace(total=200 * 1048576, used=199 * 1048576, free=1 * 1048576)
+        w = M.DeployWorker("1e84", tpc_unlock=False, family="ga102")
+        wlogs = []
+        w.log = wlogs.append
+        got = None
+        try:
+            w._deploy()
+        except RuntimeError as e:
+            got = str(e)
+        assert got, "should raise on low space"
+        assert any("残留解锁器文件（7 项）" in x for x in wlogs), wlogs
+        has(got, "分区空间不足", "NO SPACE", "剩余空间不足", "删除卷", msg="6e3 low free")
+        assert "[Errno 28]" not in got
+
+    # 6e4 复制途中写满（Errno 28）：可读中文，不再是裸 Errno 28
+    with tempfile.TemporaryDirectory() as td:
+        ul = Path(td) / "nv-uefi-unlocker"
+        ul.mkdir()
+        (ul / "dummy.txt").write_text("x", encoding="utf-8")
+        M.UNLOCKER_DIR = ul
+        M.WORK_DIR = Path(td) / "work"
+        M.run_ps_text = lambda script, extra_args=None, cwd=None, timeout=300: (
+            0, f"RESULT=REUSE\nLETTER={sysdrive}\nDISKN=0\nPARTN=3\nLABEL=NVUEFI\nVOL_MB=512\nFREE_MB=430\nCLEANED=0\n", "")
+        M.run_ps_file_stream = _fake_stream_factory()
+        M.clean_stick_dir = lambda dst: 0
+        _shutil.disk_usage = lambda p: _types.SimpleNamespace(total=1024 * 1048576, used=100 * 1048576, free=900 * 1048576)
+
+        def _cp_full(src, d, *a, **k):
+            ds = str(d).upper()
+            if ds.startswith(sysdrive + ":\\") and ("BOOTX64.EFI" in ds or ds.lower().endswith("\\TX.INI")):
+                raise OSError(28, "No space left on device")
+            return orig_cp(src, d, *a, **k)
+
+        _shutil.copyfile = _cp_full
+        got = None
+        try:
+            M.DeployWorker("1e84", tpc_unlock=False, family="ga102")._deploy()
+        except RuntimeError as e:
+            got = str(e)
+        assert got, "should raise on copy full"
+        has(got, "复制解锁器文件到", "分区空间不足", "已复制 0/2 个文件", "删除卷", msg="6e4 copy enospc")
+
+    # 6f clean_stick_dir：只清本工具自己的文件，用户文件保留
+    M.clean_stick_dir = orig2[8]
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "EFI" / "BOOT").mkdir(parents=True)
+        (d / "EFI" / "BOOT" / "BOOTX64.EFI").write_bytes(b"x")
+        (d / "tx.ini").write_text("a", encoding="utf-8")
+        (d / "fwimage_tu10x.bin").write_bytes(b"12345")
+        (d / "loader.log").write_text("log", encoding="utf-8")
+        (d / "user.txt").write_text("keep", encoding="utf-8")
+        n = M.clean_stick_dir(d)
+        assert not (d / "EFI").exists() and not (d / "tx.ini").exists() and not (d / "fwimage_tu10x.bin").exists()
+        assert not (d / "loader.log").exists()
+        assert (d / "user.txt").is_file(), "user file must stay"
+        eq(n, 4, "clean count (EFI dir + tx.ini + fwimage + loader.log)")
+finally:
+    _shutil.disk_usage = orig_du
+    _shutil.copyfile = orig_cp
+    (M.find_ssdiag, M.find_make_script, M.is_admin, M.firmware_probe, M.run_ps_text,
+     M.run_ps_file_stream, M.WORK_DIR, M.UNLOCKER_DIR, M.clean_stick_dir) = orig2
+
 print("ALL PARTITION TESTS PASSED")

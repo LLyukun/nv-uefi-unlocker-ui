@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.3.7"
+APP_VER = "1.3.8"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -173,6 +173,61 @@ def is_admin() -> bool:
         return False
 
 
+def _sys_tool(name: str) -> str:
+    """定位 Windows 自带系统工具：优先 %SystemRoot% 下的绝对路径，不依赖 PATH。"""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    for sub in ("System32", "Sysnative"):
+        try:
+            p = Path(root) / sub / name
+            if p.is_file():
+                return str(p)
+        except OSError:
+            pass
+    return name
+
+
+_PS_EXE_CACHE = ""
+
+
+def find_powershell() -> str:
+    """定位 Windows PowerShell：优先系统目录的绝对路径（不依赖 PATH），最后才回退 PATH 查找。
+
+    个别精简/被安全软件改过的系统 PATH 里没有 powershell.exe，裸名启动子进程会直接
+    FileNotFoundError [WinError 2]；这里按绝对路径找可避免，并供调用方给出可读提示。"""
+    global _PS_EXE_CACHE
+    if _PS_EXE_CACHE:
+        if os.path.isabs(_PS_EXE_CACHE) and Path(_PS_EXE_CACHE).is_file():
+            return _PS_EXE_CACHE
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    cands = [
+        Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        Path(root) / "Sysnative" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        Path(root) / "System32" / "powershell.exe",
+    ]
+    for c in cands:
+        try:
+            if c.is_file():
+                _PS_EXE_CACHE = str(c)
+                return _PS_EXE_CACHE
+        except OSError:
+            pass
+    for nm in ("powershell.exe", "powershell", "pwsh.exe", "pwsh"):
+        w = shutil.which(nm)
+        if w:
+            _PS_EXE_CACHE = w
+            return w
+    return "powershell.exe"
+
+
+def _ps_missing_message(exe: str, err) -> str:
+    return ("无法启动 PowerShell（" + str(exe) + "）：系统找不到该程序。\n"
+            "本工具需要 Windows 自带的 Windows PowerShell（5.1）来创建分区、生成载荷与写入启动项。\n"
+            "常见原因：安全软件把 powershell.exe 拦截/隔离了，或系统被精简/改动过。\n"
+            "处理：检查 %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe 是否存在；"
+            "若被安全软件隔离请恢复并加入白名单后重试；也可重启电脑后再试。\n"
+            "（原始错误：" + str(err) + "）")
+
+
 def run_hidden(args, cwd=None, timeout=300, enc=None):
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -197,17 +252,27 @@ def run_ps_text(script_text: str, extra_args=None, cwd=None, timeout=300):
     name = "ps_" + str(abs(hash(script_text)) % 10**8) + ".ps1"
     p = WORK_DIR / name
     p.write_bytes(b"\xef\xbb\xbf" + script_text.encode("utf-8"))
-    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(p)]
+    ps_exe = find_powershell()
+    args = [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(p)]
     if extra_args:
         args += [str(a) for a in extra_args]
-    return run_hidden(args, cwd=cwd, timeout=timeout, enc="utf-8")
+    try:
+        return run_hidden(args, cwd=cwd, timeout=timeout, enc="utf-8")
+    except FileNotFoundError as e:
+        if cwd and not Path(cwd).is_dir():
+            raise RuntimeError(f"工作目录不存在：{cwd}（{e}）")
+        raise RuntimeError(_ps_missing_message(ps_exe, e))
 
 
 def run_ps_file(path, extra_args=None, cwd=None, timeout=300):
-    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)]
+    ps_exe = find_powershell()
+    args = [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)]
     if extra_args:
         args += [str(a) for a in extra_args]
-    return run_hidden(args, cwd=cwd, timeout=timeout, enc="utf-8")
+    try:
+        return run_hidden(args, cwd=cwd, timeout=timeout, enc="utf-8")
+    except FileNotFoundError as e:
+        raise RuntimeError(_ps_missing_message(ps_exe, e))
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -228,14 +293,20 @@ def _dec_console(b):
 def run_ps_file_stream(path, extra_args=None, cwd=None, timeout=1200, on_line=None):
     """Run a PowerShell script and stream each output line to on_line as it arrives.
     Returns (returncode, collected_text, timed_out)."""
-    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)]
+    ps_exe = find_powershell()
+    args = [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)]
     if extra_args:
         args += [str(a) for a in extra_args]
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 0
-    p = subprocess.Popen(args, cwd=str(cwd) if cwd else None, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW, startupinfo=si)
+    try:
+        p = subprocess.Popen(args, cwd=str(cwd) if cwd else None, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW, startupinfo=si)
+    except FileNotFoundError as e:
+        if cwd and not Path(cwd).is_dir():
+            raise RuntimeError(f"工作目录不存在：{cwd}（{e}）")
+        raise RuntimeError(_ps_missing_message(ps_exe, e))
     state = {"timed_out": False}
 
     def _kill():
@@ -269,6 +340,13 @@ def run_ps_file_stream(path, extra_args=None, cwd=None, timeout=1200, on_line=No
             pass
     rc = p.returncode if p.returncode is not None else -1
     return rc, "\n".join(chunks), state["timed_out"]
+
+
+def _to_int(v, default=0):
+    try:
+        return int(float(str(v).strip()))
+    except Exception:
+        return default
 
 
 def parse_kv(text):
@@ -1634,7 +1712,11 @@ function Run-Dp([string]$txt) {
   }
   $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   $o = ''
-  try { $o = (& diskpart.exe /s $f 2>&1 | Out-String) } catch { $o = [string]$_.Exception.Message }
+  try {
+    $dpx = Join-Path $env:SystemRoot 'System32\diskpart.exe'
+    if (-not (Test-Path -LiteralPath $dpx)) { $dpx = 'diskpart.exe' }
+    $o = (& $dpx /s $f 2>&1 | Out-String)
+  } catch { $o = [string]$_.Exception.Message }
   $ErrorActionPreference = $old
   Remove-Item $f -ErrorAction SilentlyContinue
   return $o
@@ -1795,6 +1877,51 @@ function Resolve-PartIds([string]$dl) {
   } catch {}
   return $null
 }
+function Test-IsEsp([string]$dl) {
+  # EFI 系统分区（ESP）：带盘符时也绝不能当 NVUEFI 卷复用——它只有 100~300MB，
+  # 写入 70MB 解锁器会把它撑爆（No space left on device），还可能破坏 Windows 启动。
+  if (-not $dl) { return $false }
+  try {
+    $p = Get-Partition -DriveLetter $dl -ErrorAction Stop | Select-Object -First 1
+    if ($p) {
+      if ([string]$p.Type -eq 'System') { return $true }
+      try { if (([string]$p.GptType) -match 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b') { return $true } } catch {}
+    }
+  } catch {}
+  try {
+    $ld = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $dl + ":'") -ErrorAction Stop
+    if ($ld) {
+      $part = Get-CimAssociatedInstance -InputObject $ld -ResultClassName Win32_DiskPartition -ErrorAction Stop | Select-Object -First 1
+      if ($part -and ([string]$part.Type -match 'System')) { return $true }
+    }
+  } catch {}
+  return $false
+}
+function Get-VolSize([string]$dl) {
+  try {
+    $di = New-Object System.IO.DriveInfo($dl + ':\')
+    if ($di.IsReady) { return @{ Size = [int64][math]::Floor($di.TotalSize / 1MB); Free = [int64][math]::Floor($di.AvailableFreeSpace / 1MB) } }
+  } catch {}
+  return @{ Size = [int64]0; Free = [int64]0 }
+}
+function Test-PartReady([string]$letter) {
+  # 新建/复用卷确认：盘符可访问 + 卷标是 NVUEFI（盘符分配失败落到别的卷时不能误写）+ 实际可写
+  try {
+    if (-not (Test-Path ($letter + ':\'))) { return $false }
+    $lab = ''
+    try { $lab = (New-Object System.IO.DriveInfo($letter + ':\')).VolumeLabel } catch {}
+    if ($lab -ne 'NVUEFI') { return $false }
+    $pf = Join-Path ($letter + ':\') 'nvu_probe.tmp'
+    Set-Content -Path $pf -Value 'ok' -Encoding ASCII -Force -ErrorAction Stop
+    Remove-Item $pf -Force -ErrorAction SilentlyContinue
+    return $true
+  } catch { return $false }
+}
+function Clear-OwnStick([string]$dl) {
+  # 预留：旧版曾在复用前就地清理，现改为 Python 在第 4 步（复制新载荷前一刻）清理，
+  # 避免第 2/3 步生成载荷失败时把仍可用的旧部署提前清空。此函数保留仅作手动排查参考。
+  return 0
+}
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $budgetSec = 240
 $minMB = 192
@@ -1803,20 +1930,31 @@ try {
   # 1) reuse an existing NVUEFI partition (by label prefix, or a small FAT32 volume that already holds our EFI loader)
   $nv = $null
   foreach ($v in $vols) {
-    if ($v.FileSystem -eq 'FAT32' -and $v.Label -match '^NVUEFI') { $nv = $v; break }
+    if ($v.FileSystem -eq 'FAT32' -and $v.Label -match '^NVUEFI' -and -not (Test-IsEsp $v.Letter)) { $nv = $v; break }
   }
   if (-not $nv) {
     foreach ($v in $vols) {
-      if ($v.FileSystem -eq 'FAT32' -and $v.Size -gt 0 -and $v.Size -lt 2GB) {
-        try { if (Test-Path ($v.Letter + ':\EFI\BOOT\BOOTX64.EFI')) { $nv = $v; break } } catch {}
+      if ($v.FileSystem -eq 'FAT32' -and $v.Size -gt 0 -and $v.Size -lt 2GB -and -not (Test-IsEsp $v.Letter)) {
+        # 必须带本工具自己的标记（tx.ini / nvuu-stick.json）：单凭 EFI\BOOT\BOOTX64.EFI
+        # 会把带盘符的 ESP 或别的 UEFI 启动盘误认成 NVUEFI 卷（写满即 Errno 28）。
+        $isOurs = $false
+        try {
+          if ((Test-Path ($v.Letter + ':\tx.ini')) -or (Test-Path ($v.Letter + ':\nvuu-stick.json'))) { $isOurs = $true }
+        } catch {}
+        if ($isOurs) { $nv = $v; break }
       }
     }
   }
   if ($nv) {
     $ids = Resolve-PartIds $nv.Letter
+    $sz2 = Get-VolSize $nv.Letter
     Emit 'RESULT' 'REUSE'
     Emit 'LETTER' $nv.Letter
     if ($ids) { if ($ids.Disk) { Emit 'DISKN' $ids.Disk }; if ($ids.Part) { Emit 'PARTN' $ids.Part } }
+    if ($nv.Label) { Emit 'LABEL' $nv.Label }
+    Emit 'VOL_MB' ([string]$sz2.Size)
+    Emit 'FREE_MB' ([string]$sz2.Free)
+    Emit 'CLEANED' '0'
     exit 0
   }
   # 1b) an NVUEFI-labelled volume that is not FAT32 (e.g. an interrupted earlier format): format it in place and reuse
@@ -1839,10 +1977,15 @@ try {
     } catch { $fmtOk = $false }
     if ($fmtOk) {
       $ids = Resolve-PartIds $bl
+      $sz3 = Get-VolSize $bl
       Emit 'RESULT' 'REUSE'
       Emit 'LETTER' $bl
       if ($ids) { if ($ids.Disk) { Emit 'DISKN' $ids.Disk }; if ($ids.Part) { Emit 'PARTN' $ids.Part } }
       Emit 'REFORMATTED' '1'
+      Emit 'LABEL' 'NVUEFI'
+      Emit 'VOL_MB' ([string]$sz3.Size)
+      Emit 'FREE_MB' ([string]$sz3.Free)
+      Emit 'CLEANED' '0'
       exit 0
     }
   }
@@ -1906,6 +2049,7 @@ try {
       $np = New-Partition -DiskNumber $p.DiskNumber -Offset ([int64]$p.Offset + $newSize) -Size $partBytes -DriveLetter $letter -ErrorAction Stop
       Format-Volume -Partition $np -FileSystem FAT32 -NewFileSystemLabel 'NVUEFI' -Confirm:$false -Force -ErrorAction Stop | Out-Null
       if (-not (Wait-Letter $letter 8)) { throw ('new volume ' + $letter + ': not accessible after format') }
+      if (-not (Test-PartReady $letter)) { throw ('new volume ' + $letter + ': label/write check failed (drive letter may belong to another volume)') }
       Emit 'RESULT' 'CREATED'
       Emit 'LETTER' ([string]$letter)
       Emit 'DISKN' ([string]$np.DiskNumber)
@@ -1939,14 +2083,7 @@ try {
         if (Try-MountNewVolume $letter) { Start-Sleep -Milliseconds 500 }
       }
       $okNew = $false
-      try {
-        if (Test-Path ($letter + ':\')) {
-          $pf = Join-Path ($letter + ':\') 'nvu_probe.tmp'
-          Set-Content -Path $pf -Value 'ok' -Encoding ASCII -Force -ErrorAction Stop
-          Remove-Item $pf -Force -ErrorAction SilentlyContinue
-          $okNew = $true
-        }
-      } catch { $okNew = $false }
+      $okNew = Test-PartReady $letter
       if ($okNew) {
         $ids = Resolve-PartIds $letter
         Emit 'RESULT' 'CREATED'
@@ -1989,7 +2126,9 @@ function Run-Dp([string]$txt) {
   $f = Join-Path $env:TEMP ('nvu_dp_' + [guid]::NewGuid().ToString('N') + '.txt')
   Set-Content -Path $f -Value $txt -Encoding ASCII -Force
   $oldEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-  $o = (& diskpart.exe /s $f 2>&1 | Out-String)
+  $dpx = Join-Path $env:SystemRoot 'System32\diskpart.exe'
+  if (-not (Test-Path -LiteralPath $dpx)) { $dpx = 'diskpart.exe' }
+  $o = (& $dpx /s $f 2>&1 | Out-String)
   $ErrorActionPreference = $oldEap
   Remove-Item $f -ErrorAction SilentlyContinue
   return $o
@@ -2102,7 +2241,12 @@ def find_gpu_class_key(dev):
 # ------------------------------------------------------------- bcdedit ------
 
 def bcd(args, timeout=60):
-    rc, out, err = run_hidden(["bcdedit.exe"] + list(args), timeout=timeout, enc="mbcs")
+    exe = _sys_tool("bcdedit.exe")
+    try:
+        rc, out, err = run_hidden([exe] + list(args), timeout=timeout, enc="mbcs")
+    except FileNotFoundError as e:
+        raise RuntimeError("无法运行 bcdedit.exe（系统自带的启动配置工具）：" + str(e) +
+                           "\n请检查 %SystemRoot%\\System32\\bcdedit.exe 是否被安全软件删除/拦截后重试。")
     return rc, (out or "") + (err or "")
 
 
@@ -2376,7 +2520,7 @@ def register_rearm_task(guid: str):
         return False, f"写入触发脚本失败：{e}"
     ps = (
         "$ErrorActionPreference='Stop';"
-        "$act = New-ScheduledTaskAction -Execute 'C:\\Windows\\System32\\cmd.exe' "
+        "$act = New-ScheduledTaskAction -Execute " + _ps_sq(_sys_tool("cmd.exe")) + " "
         "-Argument " + _ps_sq(f'/c "{cmd}"') + ";"
         "$trg = New-ScheduledTaskTrigger -AtStartup;"
         "try { $trg.Delay = 'PT15S' } catch {};"
@@ -2397,7 +2541,7 @@ def register_rearm_task(guid: str):
     # 回退：schtasks.exe（旧版 Windows 或 ScheduledTasks 模块不可用）
     try:
         rc2, out2, err2 = run_hidden(
-            ["schtasks.exe", "/Create", "/TN", REARM_TASK, "/TR", f'cmd.exe /c "{cmd}"',
+            [_sys_tool("schtasks.exe"), "/Create", "/TN", REARM_TASK, "/TR", f'cmd.exe /c "{cmd}"',
              "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/DELAY", "0000:15", "/F"],
             timeout=90, enc="mbcs")
     except Exception as e:
@@ -2424,7 +2568,7 @@ def unregister_rearm_task():
         ok = False
     if not ok or rearm_task_state():
         try:
-            rc2, _o, _e = run_hidden(["schtasks.exe", "/Delete", "/TN", REARM_TASK, "/F"], timeout=60, enc="mbcs")
+            rc2, _o, _e = run_hidden([_sys_tool("schtasks.exe"), "/Delete", "/TN", REARM_TASK, "/F"], timeout=60, enc="mbcs")
             if rc2 == 0:
                 ok = True
         except Exception:
@@ -2443,10 +2587,16 @@ def unregister_rearm_task():
 
 def set_bootnext(guid: str):
     """写入一次性 BootNext（{fwbootmgr} bootsequence）并读回校验。返回 (ok, detail)。"""
-    rc, out = bcd(["/set", "{fwbootmgr}", "bootsequence", guid])
+    try:
+        rc, out = bcd(["/set", "{fwbootmgr}", "bootsequence", guid])
+    except Exception as e:
+        return False, str(e)[:200]
     if rc != 0:
         return False, (out or "").strip()[:200] or f"exit {rc}"
-    fw = fw_boot_order()
+    try:
+        fw = fw_boot_order()
+    except Exception:
+        fw = {}
     if fw.get("ok") and (fw.get("bootsequence") or "") == str(guid).lower():
         return True, "bootsequence=" + guid
     return False, "写入后未在 {fwbootmgr} 读到 bootsequence"
@@ -2549,6 +2699,43 @@ class CheckWorker(QThread):
             self.sig_err.emit(str(e))
 
 
+def clean_stick_dir(dst: Path) -> int:
+    """清理 NVUEFI 卷根下本工具自己的旧载荷/残留：EFI 目录 + 已知载荷与配置文件名。
+
+    只动本工具会写入的名字（*.bin / tx.ini / gsp-gate.txt / nvuu-stick.json / *.log /
+    *.sha256 / SHA256SUMS.txt），其它文件一律不碰，避免误删用户文件。返回删除项数。"""
+    n = 0
+    try:
+        efi = dst / "EFI"
+        if efi.is_dir():
+            shutil.rmtree(efi)
+            n += 1
+    except OSError:
+        pass
+    for pat in ("*.bin", "tx.ini", "gsp-gate.txt", "nvuu-stick.json", "*.log", "*.sha256", "SHA256SUMS.txt"):
+        try:
+            for fp in dst.glob(pat):
+                try:
+                    if fp.is_file():
+                        fp.unlink()
+                        n += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return n
+
+
+def _friendly_deploy_error(e):
+    """把部署阶段漏出的系统级异常（典型：FileNotFoundError [WinError 2] 找不到程序）转成可读中文。"""
+    if isinstance(e, FileNotFoundError):
+        return ("系统找不到指定的程序（[WinError 2] " + str(e).strip() + "）\n"
+                "常见原因：系统自带的 PowerShell / bcdedit 等工具被安全软件拦截或系统被精简。\n"
+                "处理：检查安全软件是否拦截本程序启动子进程（放行后重试）；"
+                "确认 %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe 存在；仍不行请重启电脑后再试。")
+    return str(e)
+
+
 class DeployWorker(QThread):
     sig_log = Signal(str)
     sig_done = Signal(object)
@@ -2577,7 +2764,8 @@ class DeployWorker(QThread):
             self.sig_done.emit(self._deploy())
         except Exception as e:
             tb = traceback.format_exc(limit=3)
-            self.sig_err.emit(str(e) + "\n" + tb.splitlines()[-1] if str(e) else tb)
+            msg = _friendly_deploy_error(e)
+            self.sig_err.emit(msg + "\n" + tb.splitlines()[-1] if msg else tb)
 
     def _deploy(self):
         exe = find_ssdiag()
@@ -2604,11 +2792,53 @@ class DeployWorker(QThread):
                 "对“未分配”空间右键“新建简单卷”→ 文件系统选 FAT32、卷标填 NVUEFI → 回到本程序点“重新部署（修复启动项）”，程序会自动复用。")
         kv = parse_kv(out)
         res = kv.get("RESULT", "")
+        # 复用旧 NVUEFI 分区时若它太小（旧版遗留的小卷，装不下 ~70MB 载荷）→ 自动删除该卷并新建 512 MB 分区替换
+        for _rep in range(2):
+            if res != "REUSE":
+                break
+            vol_mb = _to_int(kv.get("VOL_MB"))
+            lab_u = (kv.get("LABEL") or "").strip().upper()
+            if 0 < vol_mb < 192 and lab_u.startswith("NVUEFI") and kv.get("DISKN") and kv.get("PARTN"):
+                old_letter = (kv.get("LETTER") or "").strip()
+                old_dl = old_letter if old_letter.endswith(":") else (old_letter + ":")
+                self.log(f"    旧 NVUEFI 分区 {old_dl} 仅 {vol_mb} MB（装不了解锁器载荷），正在删除并用新的 512 MB 分区替换...")
+                try:
+                    _rc_r, out_r, _err_r = run_ps_text(
+                        PS_REMOVE_PARTITION,
+                        ["-DiskNumber", kv.get("DISKN"), "-PartitionNumber", kv.get("PARTN"), "-Letter", old_dl],
+                        timeout=180)
+                except Exception as e_r:
+                    raise RuntimeError(
+                        f"旧 NVUEFI 分区 {old_dl} 只有 {vol_mb} MB，装不了解锁器载荷，而自动删除旧分区失败：{e_r}\n"
+                        "请手动处理：Win+X → 磁盘管理 → 右键该分区（卷标 NVUEFI）→“删除卷”，"
+                        "然后回到本程序点“重新部署（修复启动项）”，程序会自动新建 512 MB 的 NVUEFI 分区。")
+                kvr = parse_kv(out_r)
+                if (kvr.get("RESULT") or "").upper() != "REMOVED":
+                    raise RuntimeError(
+                        f"旧 NVUEFI 分区 {old_dl} 只有 {vol_mb} MB，装不了解锁器载荷；自动删除旧分区未成功"
+                        f"（{kvr.get('DETAIL') or kvr.get('RESULT') or '未知原因'}）。\n"
+                        "请手动处理：Win+X → 磁盘管理 → 右键该分区（卷标 NVUEFI）→“删除卷”，"
+                        "然后回到本程序点“重新部署（修复启动项）”，程序会自动新建 512 MB 的 NVUEFI 分区。")
+                try:
+                    rc, out, err = run_ps_text(PS_PARTITION, ["-SizeMB", "512"], timeout=600)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(
+                        "删除旧小分区后重新创建 NVUEFI 分区超时（10 分钟未结束）。\n"
+                        "请重启 Windows 后重试；或在“磁盘管理”确认剩余的未分配空间后重试。")
+                kv = parse_kv(out)
+                res = kv.get("RESULT", "")
+                continue
+            break
         if res == "REUSE":
+            vol_mb = _to_int(kv.get("VOL_MB"))
+            cleaned = _to_int(kv.get("CLEANED"))
             if (kv.get("REFORMATTED") or "").strip() == "1":
                 self.log(f"    发现已有 NVUEFI 分区（{kv.get('LETTER')}:）但文件系统不是 FAT32（可能是上次中断遗留），已重新格式化为 FAT32 并复用。")
             else:
-                self.log(f"    已存在 NVUEFI 分区（{kv.get('LETTER')}:，磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），直接复用。")
+                self.log(f"    已存在 NVUEFI 分区（{kv.get('LETTER')}:，磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}"
+                         + (f"，{vol_mb} MB" if vol_mb else "") + "），直接复用。")
+            if cleaned:
+                self.log(f"    已清理旧 NVUEFI 分区上的残留解锁器文件（{cleaned} 项），腾出空间给新载荷。")
             stick_created = False
         elif res == "CREATED":
             size_txt = (kv.get("SIZE_MB") or "").strip() or "512"
@@ -2641,7 +2871,12 @@ class DeployWorker(QThread):
         build = WORK_DIR / "build"
         if build.exists():
             shutil.rmtree(build, ignore_errors=True)
-        shutil.copytree(UNLOCKER_DIR, build)
+        try:
+            shutil.copytree(UNLOCKER_DIR, build)
+        except OSError as e:
+            raise RuntimeError(
+                "准备解锁器工作目录失败（复制 nv-uefi-unlocker 到 " + str(build) + "）：" + str(e) + "\n"
+                "请确认程序目录下的 nv-uefi-unlocker 文件夹完整（含 make-usbroot.ps1 与 inputs），且系统盘有约 300 MB 空闲后重试。")
         for junk in ("usbroot",):
             jp = build / junk
             if jp.exists():
@@ -2674,6 +2909,8 @@ class DeployWorker(QThread):
         try:
             rc, out_text, timed_out = run_ps_file_stream(build / "make-usbroot.ps1", args, cwd=build,
                                                          timeout=900, on_line=_on_build_line)
+        except RuntimeError:
+            raise
         except Exception as e:
             raise RuntimeError(f"make-usbroot.ps1 启动失败：{e}")
         if timed_out:
@@ -2715,19 +2952,60 @@ class DeployWorker(QThread):
 
         # ---- 4. copy to stick
         self.log(f"▶ [3/5] 复制解锁器文件到 {letter} ...")
+        files = sorted(p for p in usbroot.rglob("*") if p.is_file())
+        need_bytes = sum(p.stat().st_size for p in files)
+        need_mb = (need_bytes + 1048575) // 1048576
+        pad = 6 * 1048576
+        if res == "REUSE":
+            # 新载荷已生成完毕，复制前一刻再清掉卷上本工具的旧载荷/残留（腾空间；不清用户其它文件）。
+            try:
+                _cl = clean_stick_dir(dst)
+            except Exception:
+                _cl = 0
+            if _cl:
+                self.log(f"    已清理旧 NVUEFI 分区上的残留解锁器文件（{_cl} 项），腾出空间给新载荷。")
+        try:
+            du = shutil.disk_usage(str(dst))
+        except OSError:
+            du = None
+        if du is not None and du.free < need_bytes + pad:
+            free_mb = du.free // 1048576
+            total_mb = du.total // 1048576
+            if du.total < need_bytes + pad:
+                tip = (f"目标卷 {letter} 本身容量太小（总容量 {total_mb} MB，解锁器载荷约需 {need_mb + 6} MB）。\n"
+                       f"处理：Win+X → 磁盘管理 → 右键该 {letter} 分区（卷标 NVUEFI）→“删除卷”，"
+                       "再回到本程序点“重新部署（修复启动项）”，程序会自动新建 512 MB 的 NVUEFI 分区。")
+            else:
+                tip = (f"目标卷 {letter} 剩余空间不足（剩余 {free_mb} MB，解锁器载荷约需 {need_mb + 6} MB）："
+                       "卷上可能有其它文件或上次中断的残留。\n"
+                       f"处理：打开“磁盘管理”→ 右键该 {letter} 分区（卷标 NVUEFI）→“删除卷”，"
+                       "再回到本程序点“重新部署（修复启动项）”（程序会自动新建 512 MB 分区）；或手动清空该分区后重试。")
+            raise RuntimeError(f"复制解锁器文件到 {letter} 失败：分区空间不足（NO SPACE）。\n" + tip)
         count = 0
-        for src in usbroot.rglob("*"):
+        total = len(files)
+        for src in files:
             rel = src.relative_to(usbroot)
             target = dst / rel
-            if src.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
+            try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, target)
-                count += 1
+            except OSError as e:
+                en = getattr(e, "errno", None)
+                wn = getattr(e, "winerror", None)
+                low = str(e).lower()
+                if en == 28 or wn == 112 or "no space" in low or "disk full" in low:
+                    raise RuntimeError(
+                        f"复制解锁器文件到 {letter} 失败：分区空间不足（写到 {rel} 时写满，已复制 {count}/{total} 个文件）。\n"
+                        f"解锁器载荷约需 {need_mb + 6} MB，该卷放不下——可能它是旧的小 NVUEFI 分区，或卷上有其它文件占用。\n"
+                        f"处理：打开“磁盘管理”→ 右键该 {letter} 分区（卷标 NVUEFI）→“删除卷”，"
+                        "然后回到本程序点“重新部署（修复启动项）”，程序会自动新建 512 MB 的 NVUEFI 分区。")
+                raise RuntimeError(
+                    f"复制解锁器文件到 {letter} 失败（{rel}）：{e}\n"
+                    f"处理：确认 {letter} 分区不是只读、未被安全软件拦截；也可在“磁盘管理”删除该 NVUEFI 分区后重新部署。")
+            count += 1
         if not (dst / "EFI" / "BOOT" / "BOOTX64.EFI").is_file():
             raise RuntimeError("复制后未在分区根目录找到 EFI\\BOOT\\BOOTX64.EFI。")
-        self.log(f"    已复制 {count} 个文件。")
+        self.log(f"    已复制 {count} 个文件（约 {need_mb} MB）。")
 
         # ---- 5. registry
         self.log("▶ [4/5] 写入驱动注册表（" + ("GSP 模式 + " if self.gsp else "") + "关闭 RTD3 + 关闭快速启动）...")
@@ -4329,7 +4607,7 @@ class MainWindow(QMainWindow):
 
     def _reboot(self):
         try:
-            subprocess.Popen(["shutdown.exe", "/r", "/t", "5", "/c", "NV开核工具：5 秒后重启以完成开核部署"])
+            subprocess.Popen([_sys_tool("shutdown.exe"), "/r", "/t", "5", "/c", "NV开核工具：5 秒后重启以完成开核部署"])
             self.logline("已发出重启指令，系统将在 5 秒后重启（可用 shutdown /a 取消）。")
             QMessageBox.information(self, "即将重启", "系统将在 5 秒后重启。\n重启时看到解锁器倒计时画面属正常现象，请不要按键，让它自动运行。")
         except Exception as e:

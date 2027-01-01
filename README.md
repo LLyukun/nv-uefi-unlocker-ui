@@ -2,7 +2,7 @@
 
 > **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.3.7-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.3.8-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -85,7 +85,7 @@
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.3.7-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。
+2. 下载 `NvUnlockTool-v1.3.8-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -172,6 +172,14 @@
 - 失败按 DETAIL 关键字归类为可操作建议：BitLocker / MBR 已满 4 个主分区 / 没有空盘符 / 只读写保护 / VDS 服务异常 / 权限或被安全软件拦截 / 动态磁盘·存储池·RAID / 分区对齐·参数错误 / 空间不足；并附**手动兜底**步骤（磁盘管理压缩 512 MB → 新建 FAT32、卷标 `NVUEFI` → 回来点「重新部署（修复启动项）」即自动复用）。脚本总时长预算 240 秒（防止多候选耗尽外层超时），外层超时 10 分钟并转为中文提示。
 - `make-usbroot.ps1` 生成载荷失败 / 超时也按最后输出给出排查建议（网络下载、权限拦截、驱动、磁盘空间、脚本策略）。
 - 新增 `tests/test_partition.py`：脚本能力静态检查、PowerShell 语法解析（`Parser::ParseFile`）、失败归类断言、`DeployWorker` 第 1/2 步报错路径。
+
+**v1.3.8 起修复「复制解锁器到 NVUEFI 分区时 `No space left on device`（Errno 28）」**：
+
+- **不再误复用 ESP / 其它启动盘**：带盘符的 EFI 系统分区（ESP，通常仅 100~300 MB）或别的 UEFI 启动盘根目录也有 `\EFI\BOOT\BOOTX64.EFI`，旧版只凭这个文件就把它们当 NVUEFI 卷复用，写 ~70 MB 载荷时直接写满。现在复用要求「卷标 `NVUEFI` 或卷上有本工具标记 `tx.ini` / `nvuu-stick.json`」且**不是 ESP**（`Get-Partition` 的 `Type=System` / GPT 类型 GUID `c12a7328-…` / `Win32_DiskPartition.Type` 任一命中即排除）；新建卷也会用 `Test-PartReady` 验证卷标必须为 `NVUEFI` 才写入，盘符分配失败时不会误写别的卷。
+- **复用后在复制新载荷前自动清理**：`clean_stick_dir` 先删掉本工具自己写过的旧载荷（`EFI` 目录、`*.bin`、`tx.ini`、`gsp-gate.txt`、`nvuu-stick.json` 等，其它文件不动），腾出空间；放在第 4 步复制前一刻才清，第 2/3 步生成载荷失败不会提前破坏旧部署；PS 端同时回报 `VOL_MB` / `FREE_MB`。
+- **旧的小分区自动替换**：复用的 `NVUEFI` 卷容量 `< 192 MB`（旧版遗留的小卷）时，先自动删除该卷（`PS_REMOVE_PARTITION`，会扩回前一分区），再新建 512 MB 分区；失败给出「磁盘管理 → 删除卷 → 重新部署」的手动步骤。
+- **复制前空间预检 + 写满中文报错**：按 usbroot 实际字节数（+6 MB 余量）对比 `shutil.disk_usage`，不足时直接提示「分区空间不足（NO SPACE）」并区分「卷本身太小 / 剩余不足」给出处理步骤；复制途中 `OSError` errno 28 / winerror 112 也转成中文（含写到第几个文件），不再是裸 `[Errno 28]`。
+- 新增 `tests/test_partition.py` 第 6 节：ESP 保护/清理/容量字段静态断言、小卷自动删卷替换的调用序列、复制前空间拦截、途中写满报错断言。
 </details>
 
 <details>
@@ -278,6 +286,16 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 - **SS / Quadro 已解锁（`VERDICT=UNLOCKED`）但 TPC 没点亮**（Turing）→ 结论卡片写明「部分生效」，可重新部署重写载荷后再试，并把 `NVUEFI` 分区的 `loader.log` 发给作者。
 </details>
 
+<details>
+<summary><b>16. 开核时弹窗报「[WinError 2] 系统找不到指定的文件。」（FileNotFoundError）？</b></summary>
+
+**含义**：程序要调用的 Windows 系统工具（Windows PowerShell / bcdedit / shutdown 等）启动失败。常见于安全软件拦截子进程、`powershell.exe` 被隔离或删除，或系统被精简/改动过（PATH 中缺少 `powershell.exe` 时裸名启动就会报 `[WinError 2]`）。
+
+**v1.3.8 起的处理**：系统工具一律改用绝对路径调用（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`、`System32\bcdedit.exe`、`shutdown.exe`、`schtasks.exe`，脚本内 `diskpart.exe` 同理），不再依赖 PATH；仍找不到时会给出中文说明（「无法启动 PowerShell（…）」/「无法运行 bcdedit.exe（…）」）和处理步骤，不再是裸的 `WinError 2`。
+
+**你可以做的**：① 在安全软件（电脑管家 / 360 / 火绒等）里放行本程序及其子进程；② 确认 `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` 存在（被隔离就恢复）；③ 重启电脑后再试；仍失败请把完整报错发给作者。
+</details>
+
 ## 🛠 从源码运行与构建
 
 ### 环境
@@ -364,6 +382,10 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.3.8**
+  - **修复「复制解锁器文件到 X: 时 `No space left on device`（Errno 28）」**：① 复用旧分区不再误认带盘符的 ESP（EFI 系统分区）或其它 UEFI 启动盘——必须带本工具标记（`tx.ini` / `nvuu-stick.json`）且不是 ESP（GPT 类型 / `Type=System`）；新建卷也验证卷标为 `NVUEFI` 才写入；② 复用后在复制新载荷前自动清理本工具旧载荷（`EFI` 目录、`*.bin`、`tx.ini` 等，不动其它文件；第 2/3 步失败不会提前清空旧部署）；③ 旧 `NVUEFI` 卷 `< 192 MB` 时自动删除并新建 512 MB 分区替换；④ 复制前按载荷实际大小预检剩余空间，不足/写满时给出中文处理步骤（含「磁盘管理 → 删除卷 → 重新部署」），不再是裸 `Errno 28`。
+  - **修复「开核时弹窗报 `[WinError 2] 系统找不到指定的文件`」**：`powershell.exe` / `bcdedit.exe` / `shutdown.exe` / `schtasks.exe` / `diskpart.exe` 一律改用系统绝对路径（`%SystemRoot%\System32\…`），不依赖 PATH；找不到时转为中文提示（「无法启动 PowerShell…」「无法运行 bcdedit.exe…」），`DeployWorker` 兜底把 `FileNotFoundError` 也转成可读说明；`copytree` 解锁器工作目录失败、工作目录不存在、`set_bootnext` 异常均有中文提示/兼容回退。
+  - 新增 FAQ 16 与 `tests/test_partition.py` 第 6 节（ESP 保护、清理/容量字段、小卷自动替换调用序列、复制前空间拦截、途中写满报错、找不到 PowerShell/bcdedit 的中文提示）。
 - **v1.3.7**
   - **修复“开核后无限重启、进不去系统”**：根因是旧版把 `NVUEFI-Unlocker` 固件启动项置顶，每次开机先跑解锁器再由它链载 `bootmgfw.efi`；一旦链载失败（多 ESP/残留 ESP、MSI/AMI `\BCD` 0xc0000034、事务后 GOP 重建复位、winload 0xc000009a 等）就循环重启。
   - 新机制：**一次性触发（UEFI `BootNext`）+ 开机自检任务**。`NVUEFI-Unlocker` 作为惰性项追加到启动顺序末尾；每次进入 Windows 后由计划任务 `NvUnlockTool-RearmBootNext`（SYSTEM，开机触发）执行 `C:\ProgramData\NvUnlockTool\rearm_bootnext.cmd`，写入 `bcdedit /set {fwbootmgr} bootsequence <GUID>` 标记下一次启动。固件消费后自动清除 `BootNext`：即使某次解锁器/链载失败，下一次也会直接进入 Windows Boot Manager——最坏只丢一次解锁，不再无限重启。固件不支持 `BootNext` 时自动退回旧置顶方式并在日志警告。
