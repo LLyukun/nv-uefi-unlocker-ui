@@ -23,7 +23,7 @@ from pathlib import Path
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
-from PySide6.QtGui import QFont, QIcon, QTextCursor
+from PySide6.QtGui import QFont, QIcon, QTextCursor, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QPlainTextEdit, QMessageBox, QFrame, QSizePolicy,
@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.3.6"
+APP_VER = "1.3.7"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -280,6 +280,110 @@ def parse_kv(text):
             if re.fullmatch(r"[A-Z_]+", k):
                 kv[k] = v.strip()
     return kv
+
+
+
+_PARTITION_HINTS = [
+    (("bitlocker", "fullyencrypted", "manage-bde", "设备加密"),
+     "检测到该磁盘启用了 BitLocker / 设备加密：先暂停保护或解密后再试——\n"
+     "  · 管理员命令行执行  manage-bde -protectors -disable C:  （暂停保护，下次重启会自动恢复保护）；\n"
+     "  · 或在“设置 → 隐私和安全性 → 设备加密”里暂时关闭。"),
+    (("mbr-primary=4",),
+     "该磁盘是 MBR 分区表且已有 4 个主分区，无法再新建第 5 个主分区：\n"
+     "  · 在“磁盘管理”删除/合并一个主分区，或把这块数据盘转为 GPT 后再试\n"
+     "    （diskpart → select disk N → convert gpt；会清空该盘数据，请先备份）；\n"
+     "  · 临时盘也可以建在另一块有空闲空间的磁盘上（程序会自动尝试所有 NTFS 固定分区）。"),
+    (("no free drive letter",),
+     "所有可用盘符都被占用了，没有空盘符分给新分区：\n"
+     "  在“磁盘管理”里右键一个用不到的卷（光驱 / 虚拟盘 / 映射盘）→“更改驱动器号和路径”→ 删除盘符，再重试。"),
+    (("disk=readonly", "write-protected", "写保护", "read-only", "media is write protected"),
+     "磁盘处于只读 / 写保护状态：\n"
+     "  在“磁盘管理”确认磁盘图标没有“只读”；管理员命令行执行 diskpart → select disk N → attributes disk clear readonly；\n"
+     "  若磁盘是 BitLocker 锁定卷，请先解锁；并检查 BIOS 是否有磁盘写保护设置。"),
+    (("virtual disk service", "defragsvc", "virtual disk"),
+     "Windows 的虚拟磁盘服务（VDS）异常：\n"
+     "  管理员命令行执行 net start vds 与 net start defragsvc；仍报错请重启一次 Windows 后重试。"),
+    (("access is denied", "access denied", "拒绝访问", "0x80070005", "requires elevation", "需要提升"),
+     "权限不足或被安全软件拦截了分区操作：\n"
+     "  · 请右键 NvUnlockTool.exe →“以管理员身份运行”；\n"
+     "  · 临时退出腾讯电脑管家 / 360 / 火绒 / ACE 等安全软件（含右下角托盘）后重试。"),
+    (("dynamic", "动态卷", "动态磁盘", "storage spaces", "存储池", "raid", "rst", "不是基本卷", "not basic"),
+     "该卷是动态磁盘 / 存储池 / Intel RST（RAID）卷，不支持直接压缩新建分区：\n"
+     "  · 请换一块普通“基本磁盘”上的 NTFS 分区（程序会自动尝试其它盘）；\n"
+     "  · 或按下面的“手动兜底”在磁盘管理里手动压缩并新建 FAT32 分区（卷标 NVUEFI），程序会自动复用。"),
+    (("0x80070057", "参数错误", "parameter is incorrect", "incorrect function", "offset", "alignment", "对齐", "backup header"),
+     "分区调整被系统拒绝（常见于分区尾部有恢复分区 / 页面文件 / 对齐问题）：\n"
+     "  · 先重启一次 Windows 再试（释放被占用的卷句柄）；\n"
+     "  · 仍不行请按下面的“手动兜底”在“磁盘管理”里手动压缩并新建分区。"),
+    (("shrinkable", "shrink", "not enough", "insufficient", "space", "空间", "0x80070070", "0x8007000e",
+      "minimum", "无法将卷压缩", "压缩", "size is too small"),
+     "没有足够的可压缩空间（磁盘太满，或尾部有不可移动的系统文件）：\n"
+     "  · 清空回收站、删除 %TEMP% 与 Windows 更新缓存（设置 → 系统 → 存储 → 临时文件）；\n"
+     "  · 管理员命令行执行 powercfg /h off 关闭休眠以释放 hiberfil.sys（需要重启后空间才释放，会同时关闭休眠）；\n"
+     "  · 关闭系统保护 / 卷影副本，或限制其空间：vssadmin resize shadowstorage /for=C: /on=C: /maxsize=2GB；\n"
+     "  · 虚拟内存页面文件很大的话，在“系统属性 → 高级 → 性能 → 高级 → 虚拟内存”里把它移到别的盘（需重启）；\n"
+     "  · 在“此电脑”右键 C: → 属性 → 工具 → 优化（碎片整理），或先做一次 Windows 磁盘优化；\n"
+     "  · 也在“磁盘管理”对 C: 右键“压缩卷”看“可用压缩空间大小”：若明显小于 512 MB，说明尾部被不可移动文件占用，"
+     "可先关闭休眠/系统保护并重启后再压缩；\n"
+     "  · 如其它盘有空闲空间，程序会自动改用其它盘；请确保至少一个 NTFS 分区有 ≥ 512 MB 空闲。"),
+]
+
+
+def partition_failure_advice(detail="", res=""):
+    """按创建 NVUEFI 分区失败时的 DETAIL（命令行/diskpart 输出）给出针对性中文处理建议。"""
+    t = (str(detail or "") + " " + str(res or "")).lower()
+    hits = []
+    for keys, advice in _PARTITION_HINTS:
+        if any(k.lower() in t for k in keys):
+            hits.append(advice)
+            break
+    if not hits:
+        hits.append(
+            "未能从输出中识别出明确原因（多为没找到可压缩的 NTFS 固定分区，或磁盘/分区表较特殊）：\n"
+            "  · 确认系统盘（通常是 C:）所在磁盘为“基本磁盘”、文件系统 NTFS、剩余空间 ≥ 1 GB；\n"
+            "  · 清理空间 / 关闭休眠（powercfg /h off）后重启再试；\n"
+            "  · 或按下面的“手动兜底”手动建一个 FAT32 分区（卷标 NVUEFI）。")
+    return "\n".join(hits)
+
+
+def partition_failure_message(res="", detail=""):
+    """创建 NVUEFI 分区失败时的完整错误文案（用于部署日志与弹窗）。"""
+    d = str(detail or "").strip()
+    if len(d) > 1200:
+        d = d[:1200] + " …"
+    r = str(res or "").strip() or "未知错误"
+    parts = [
+        f"创建 NVUEFI 临时启动分区失败（{r}）。",
+        "NVUEFI 是程序在硬盘尾部压缩出的 512 MB FAT32 小分区（最小可降到 192 MB），只存约 70 MB 解锁载荷，"
+        "不会格式化、也不会动你的数据。",
+        "原因与处理：\n" + partition_failure_advice(d, r),
+        "检查详情（DETAIL）：" + (d or "（未返回详细信息）"),
+        "手动兜底：Win+X → 磁盘管理 → 对任意剩余空间 ≥ 1 GB 的 NTFS 分区右键“压缩卷”，输入 512 → "
+        "对出现的“未分配”空间右键“新建简单卷”→ 文件系统选 FAT32、卷标填 NVUEFI、分配任意盘符 → "
+        "完成后回到本程序点“重新部署（修复启动项）”，程序会自动复用该分区，无需重装。",
+        "处理后请点“重新检查”再试；若仍失败，请把本段错误（含 DETAIL）复制给作者。",
+    ]
+    return "\n".join(parts)
+
+
+def usbroot_failure_advice(tail=""):
+    """生成解锁载荷（usbroot）失败时的补充排查建议。"""
+    t = str(tail or "").lower()
+    tips = []
+    if any(k in t for k in ("download", "fetch", "webexception", "ssl", "proxy", "timed out", "timeout",
+                            "无法连接", "远程", "404", "403", "502")):
+        tips.append("· 网络下载失败：请确认能访问 NVIDIA 下载站；离线输入 inputs\\ 应随包附带，缺失时可手动放入 nv-uefi-unlocker\\inputs\\ 后重试。")
+    if any(k in t for k in ("access is denied", "拒绝访问", "denied", "unauthorized", "blocked")):
+        tips.append("· 权限/拦截：请以管理员身份运行，并临时退出腾讯电脑管家、360、火绒等安全软件后重试。")
+    if any(k in t for k in ("driverstore", "nv_dispi", "gsp", "firmware", "no nvidia", "驱动")):
+        tips.append("· 驱动/固件：请确认已安装与本卡匹配的 NVIDIA 官方驱动（可在官网更新到较新版本），重启后再试。")
+    if any(k in t for k in ("no space", "空间不足", "disk full", "enospc")):
+        tips.append("· 磁盘空间不足：请清理系统盘 %TEMP% 后重试。")
+    if any(k in t for k in ("executionpolicy", "无法加载文件", "not digitally signed", "未对文件")):
+        tips.append("· 脚本被策略拦截：请检查杀毒/组策略是否禁止运行脚本。")
+    if not tips:
+        tips.append("· 可重启电脑后再试；若仍失败，请把上方最后几行输出复制给作者。")
+    return "\n".join(tips)
 
 
 # ------------------------------------------------------- component lookup ----
@@ -585,7 +689,7 @@ def _unlock_steps(turing):
     return ("点击“开始开核”将执行：\n"
             "  ① 在空闲磁盘空间新建 512 MB FAT32 分区 NVUEFI，写入由本机驱动固件生成的解锁器（含 GTX 16 / RTX 20 / 30 / 40 全家族载荷，同一分区可通用）；\n"
             + reg +
-            "  ③ 添加固件启动项 NVUEFI-Unlocker 并置顶 —— 以后每次开机自动解锁（5 秒倒计时，按任意键可跳过）。\n"
+            "  ③ 添加固件启动项 NVUEFI-Unlocker（一次性触发）并注册开机自检任务：每次开机先运行解锁器（5 秒倒计时，按任意键可跳过）再自动进入 Windows；某次失败只影响一次启动，不会反复重启。\n"
             "完成后需要重启电脑一次。")
 
 
@@ -859,8 +963,14 @@ def detect_deployment():
     """探测本机开核部署状态：tool（本工具部署）/ manual（手工或其它方式）/ partition（仅分区）/ none。"""
     st = load_state()
     if st and st.get("deployed_at"):
+        bm = st.get("boot_mode") or ""
+        reason = st.get("boot_mode_reason") or ""
         return {"mode": "tool", "deployed_at": st.get("deployed_at", ""), "guid": st.get("fw_entry_guid", ""),
-                "letter": (st.get("stick") or {}).get("letter", ""), "state": st}
+                "letter": (st.get("stick") or {}).get("letter", ""), "state": st,
+                "legacy_boot": bm != "oneshot",
+                "boot_mode": bm, "boot_mode_reason": reason,
+                # 兼容模式：本机固件不执行一次性 BootNext，改用置顶触发（boot_mode=legacy-head）
+                "compat_boot": bm == "legacy-head"}
     guid = ""
     try:
         for g, desc, _blk in fw_entries():
@@ -1027,9 +1137,18 @@ def read_loader_log(letter=""):
     return info
 
 
-def fw_boot_order():
-    """读取 UEFI 固件启动顺序（{fwbootmgr} displayorder），定位 NVUEFI-Unlocker 的位置。"""
-    out = {"ok": False, "order": [], "our_pos": -1, "first": "", "our_guid": "", "error": ""}
+def fw_boot_order(want_guid=""):
+    """读取 UEFI 固件启动顺序（{fwbootmgr} displayorder）与一次性 BootNext（bootsequence）。
+
+    want_guid：部署记录里的固件启动项 GUID。固件 / Windows 可能改写描述，也可能把启动项
+    移出 BootOrder（部分固件在链载失败后甚至删除该项、或被 BIOS 重置）；按 GUID 定位才可靠。
+    返回里除 our_pos（在启动顺序中的位置，-1=不在）外，还给出：
+      our_exists   固件里是否还登记着这个启动项（即使已不在启动顺序中）
+      our_desc / desc_changed   实际描述、是否已被改写（靠 GUID 认出来的）
+    """
+    out = {"ok": False, "order": [], "our_pos": -1, "first": "", "our_guid": "", "error": "",
+           "bootsequence": "", "our_exists": False, "our_desc": "", "desc_changed": False,
+           "expected_guid": "", "entries": []}
     try:
         rc, txt = bcd(["/enum", "{fwbootmgr}"])
     except Exception as e:
@@ -1038,68 +1157,218 @@ def fw_boot_order():
     if rc != 0:
         out["error"] = re.sub(r"\s+", " ", (txt or "").strip())[:120] or f"exit {rc}"
         return out
-    lines = (txt or "").replace("\r\n", "\n").split("\n")
-    order = []
-    i = 0
-    while i < len(lines):
-        m = re.match(r"^\s*displayorder\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[i], re.I)
-        if m:
-            order.append(m.group(1).lower())
-            j = i + 1
-            while j < len(lines):
-                m2 = re.match(r"^\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[j])
-                if not m2:
-                    break
-                order.append(m2.group(1).lower())
-                j += 1
-            i = j
-            continue
-        i += 1
+    parsed = parse_fwbootmgr(txt)
+    order = parsed["order"]
+    out["bootsequence"] = parsed["bootsequence"]
     if not order:
         out["error"] = "未解析到 displayorder"
         return out
     descs = {}
     try:
         for g, desc, _blk in fw_entries():
-            descs[g.lower()] = desc
+            key = str(g or "").lower()
+            if not key:
+                continue
+            clean = re.sub(r"[\x00-\x1f^]+", "", desc or "").strip()
+            if key not in descs or (not descs[key] and clean):
+                descs[key] = clean
     except Exception:
         pass
+    wg = str(want_guid or "").strip().lower()
     out["ok"] = True
-    out["order"] = [{"guid": g, "desc": re.sub(r"[\x00-\x1f^]+", "", descs.get(g, "")).strip()} for g in order]
+    out["expected_guid"] = wg
+    out["order"] = [{"guid": g, "desc": descs.get(g, "")} for g in order]
     out["first"] = out["order"][0]["desc"] if out["order"] else ""
-    for idx, it in enumerate(out["order"]):
-        nm = (it["desc"] or "").lower()
-        if "nvuefi" in nm or "unlocker" in nm:
-            out["our_pos"] = idx
-            out["our_guid"] = it["guid"]
-            break
+    out["entries"] = [{"guid": g, "desc": d} for g, d in descs.items()]
+
+    def _is_ours(d):
+        low = (d or "").lower()
+        return ("nvuefi" in low) or ("unlocker" in low)
+
+    # 1) 先按部署记录里的 GUID 在启动顺序里找（描述被固件改写也能认出）
+    if wg and wg in order:
+        idx = order.index(wg)
+        out["our_pos"] = idx
+        out["our_guid"] = wg
+        out["our_exists"] = True
+        out["our_desc"] = descs.get(wg, "")
+        out["desc_changed"] = bool(out["our_desc"]) and not _is_ours(out["our_desc"])
+    else:
+        # 2) 再按描述匹配（兼容手工部署 / 旧记录无 GUID）
+        for idx, it in enumerate(out["order"]):
+            if _is_ours(it["desc"]):
+                out["our_pos"] = idx
+                out["our_guid"] = it["guid"]
+                out["our_exists"] = True
+                out["our_desc"] = it["desc"]
+                break
+    if not out["our_exists"]:
+        # 3) 不在启动顺序里：看固件里是否还登记着它（被移出顺序 / 描述被改写 / 已彻底删除）
+        if wg and wg in descs:
+            out["our_exists"] = True
+            out["our_guid"] = wg
+            out["our_desc"] = descs[wg]
+            out["desc_changed"] = bool(out["our_desc"]) and not _is_ours(out["our_desc"])
+        else:
+            for g, d in descs.items():
+                if _is_ours(d):
+                    out["our_exists"] = True
+                    out["our_guid"] = g
+                    out["our_desc"] = d
+                    break
     return out
 
 
+_BOOT_TS_CACHE = {"ts": 0.0}
+
+
+def system_boot_ts() -> float:
+    """本次 Windows 开机的 Unix 时间戳（进程内缓存）。优先 WMI LastBootUpTime（不受睡眠影响），失败退回开机时长推算。"""
+    ts = float(_BOOT_TS_CACHE.get("ts") or 0.0)
+    if ts > 0:
+        return ts
+    ps = ("$b = (Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime;"
+          "Write-Output ([DateTimeOffset]$b).ToUnixTimeSeconds()")
+    try:
+        rc, out, _err = run_ps_text(ps, timeout=25)
+        if rc == 0:
+            for tok in reversed((out or "").split()):
+                try:
+                    v = float(tok)
+                except Exception:
+                    continue
+                if v > 1_000_000_000:
+                    ts = v
+                    break
+    except Exception:
+        ts = 0.0
+    if ts <= 0 or ts > time.time() + 120:
+        try:
+            fn = ctypes.windll.kernel32.GetTickCount64
+            fn.restype = ctypes.c_ulonglong
+            ts = time.time() - fn() / 1000.0
+        except Exception:
+            ts = 0.0
+    if ts > 0:
+        _BOOT_TS_CACHE["ts"] = ts
+    return ts
+
+
 def deploy_diagnostics(di=None):
-    """汇总开机解锁诊断：loader.log 是否写入、EFI 侧判定、固件启动项位置、与部署时间的先后。"""
+    """汇总开机解锁诊断：loader.log 是否写入、EFI 侧判定、固件启动项位置/触发方式、与部署时间/本次开机的先后。"""
     di = di if di is not None else detect_deployment()
     mode = di.get("mode", "none")
     st = di.get("state") or {}
     dep = st.get("deployed_at") or ""
     letter = di.get("letter") or ""
     log = read_loader_log(letter)
-    fw = fw_boot_order()
-    if fw.get("ok"):
-        g = (st.get("fw_entry_guid") or "").lower()
-        if fw.get("our_pos", -1) < 0 and g:
-            for idx, it in enumerate(fw.get("order") or []):
-                if it.get("guid") == g:
-                    fw["our_pos"] = idx
-                    fw["our_guid"] = g
-                    break
-    if log.get("exists") and dep:
+    want_guid = ""
+    if mode == "tool":
+        want_guid = str(st.get("fw_entry_guid") or di.get("guid") or "").strip().lower()
+    fw = fw_boot_order(want_guid)
+    boot_ts = 0.0
+    try:
+        boot_ts = system_boot_ts()
+    except Exception:
+        boot_ts = 0.0
+    dep_ts = 0.0
+    if dep:
         try:
             dep_ts = datetime.fromisoformat(dep).timestamp()
-            log["after_deploy"] = log["mtime"] >= dep_ts - 180
         except Exception:
-            log["after_deploy"] = None
-    return {"mode": mode, "deployed_at": dep, "letter": letter, "log": log, "fw": fw}
+            dep_ts = 0.0
+    if log.get("exists"):
+        if dep_ts:
+            log["after_deploy"] = log["mtime"] >= dep_ts - 180
+        if boot_ts:
+            # 本次 Windows 启动之后写入的 loader.log 才说明“这次开机跑过解锁器”
+            log["this_boot"] = bool(log.get("mtime", 0.0) >= boot_ts - 5)
+    # 部署发生在本次开机之后 → 还没重启过，重启时 BootNext 才会生效
+    pending = bool(dep_ts and boot_ts and dep_ts > boot_ts + 5)
+    oneshot = st.get("boot_mode") == "oneshot"
+    # 兼容模式（v1.3.7 起）：固件不执行一次性 BootNext 时改用“置顶启动”（boot_mode=legacy-head）
+    compat = st.get("boot_mode") == "legacy-head"
+    task = ""
+    if mode in ("tool", "manual"):
+        try:
+            task = rearm_task_state()
+        except Exception:
+            task = ""
+    return {"mode": mode, "deployed_at": dep, "letter": letter, "log": log, "fw": fw,
+            "boot_mode": st.get("boot_mode") or ("legacy-head" if dep else ""),
+            "boot_mode_reason": st.get("boot_mode_reason") or "",
+            "oneshot": oneshot, "compat": compat, "rearm_task": task,
+            "pending_reboot": pending, "boot_ts": boot_ts, "deployed_ts": dep_ts}
+
+
+def _fw_entry_state(fw):
+    """返回 (pos, exists)：兼容旧诊断字典（缺 our_exists 时以 pos>=0 推断）。"""
+    fw = fw or {}
+    pos = fw.get("our_pos", -1)
+    exists = fw.get("our_exists")
+    if exists is None:
+        exists = pos >= 0
+    return pos, bool(exists)
+
+
+def loader_ran_this_boot(bd):
+    """本次开机（本次 Windows 启动）解锁器是否运行过。旧诊断字典无 this_boot 字段时按“运行过”处理。"""
+    log = (bd or {}).get("log") or {}
+    if not log.get("exists"):
+        return False
+    return log.get("this_boot") is not False
+
+
+def loader_never_ran_since_deploy(bd):
+    """部署之后解锁器是否一次都没运行过（loader.log 不存在，或最后写入早于部署时间）。"""
+    log = (bd or {}).get("log") or {}
+    if not log.get("exists"):
+        return True
+    return log.get("after_deploy") is False
+
+
+def oneshot_fallback_reason(bd, unlocked=False):
+    """一次性 BootNext 部署后，启动项与自检任务都正常、但解锁器从未运行：
+    说明本机固件没有执行 BootNext。返回 "bootnext" 时，重新部署应自动改用兼容模式（置顶启动）。"""
+    bd = bd or {}
+    if unlocked or not bd.get("oneshot") or bd.get("mode") != "tool":
+        return ""
+    if not loader_never_ran_since_deploy(bd):
+        return ""
+    if not rearm_task_ready(bd):
+        return ""
+    fw = bd.get("fw") or {}
+    if not fw.get("ok"):
+        return ""
+    pos, exists = _fw_entry_state(fw)
+    if not exists or pos < 0:
+        return ""
+    return "bootnext"
+
+
+def partial_unlock_hint(bd, d):
+    """VERDICT=UNLOCKED（SS / Quadro 已生效）但 Turing 的健康 TPC 没点亮时的补充说明；其它情形返回空串。"""
+    d = d or {}
+    if not d.get("unlocked"):
+        return ""
+    fam = FAMILIES.get(d.get("family") or "") or {}
+    if not fam.get("tpc_unlock"):
+        return ""
+    reclaim = (d.get("off") or 0) + (d.get("gpc_off") or 0)
+    if reclaim <= 0:
+        return ""
+    n_sm = reclaim * 2
+    bd = bd or {}
+    log = bd.get("log") or {}
+    head = f"\n⚠ 部分生效：SS / Quadro 特性已解锁（VERDICT=UNLOCKED），但 {reclaim} 个健康 TPC（+{n_sm} SM）没有点亮。"
+    if bd.get("mode") in ("tool", "manual") and log.get("exists"):
+        if log.get("outcome") == "unlocked" and loader_ran_this_boot(bd):
+            return head + ("loader.log 显示本次开机解锁事务已完成（unlock=true），说明 TPC 回收阶段（tpc_unlock）没在这张卡上生效。"
+                           "请把 NVUEFI 分区上的 loader.log 发给作者；也可点“重新部署（修复启动项）”重写载荷后再试。")
+        if not loader_ran_this_boot(bd):
+            return head + ("且本次开机解锁器没有运行（loader.log 不是本次开机写入的）：当前的 SS 解锁可能来自上一次开机的残留状态。"
+                           "请先重启（让解锁器重新运行一次）后再检查；如仍显示部分生效，请把 loader.log 发给作者。")
+    return head + "可点“重新部署（修复启动项）”重写载荷（含 tpc_unlock）后再试；若仍如此，请把 NVUEFI 分区上的 loader.log 发给作者。"
 
 
 def boot_diag_hint(bd, unlocked=False):
@@ -1112,24 +1381,85 @@ def boot_diag_hint(bd, unlocked=False):
     fw = bd.get("fw") or {}
     if mode not in ("tool", "manual") and not log.get("exists"):
         return ""
-    if not log.get("exists"):
-        h = "\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log —— 重启时解锁器没被执行（启动项未生效或 Secure Boot 仍开启），详情见下方运行日志。"
-        if fw.get("ok") and fw.get("our_pos", -1) > 0:
-            h = f"\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，且启动项 NVUEFI-Unlocker 排在第 {fw['our_pos'] + 1} 位 —— 重启时没被执行，请重新部署置顶。"
-        elif fw.get("ok") and fw.get("our_pos", -1) < 0:
-            h = "\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，固件启动顺序里也没有 NVUEFI-Unlocker 启动项 —— 请点“开始开核 →”重新部署修复。"
-        return h
+    oneshot = bool(bd.get("oneshot"))
+    compat = bool(bd.get("compat"))
+    pos, exists = _fw_entry_state(fw)
+    gshow = fw.get("expected_guid") or fw.get("our_guid") or ""
+
+    # ============ 情况 1：本次开机没有运行解锁器（解锁状态当然还是未开核） ============
+    if not loader_ran_this_boot(bd):
+        if bd.get("pending_reboot"):
+            return ("\n⚠ 已部署，尚未重启：请先重启电脑（不要用睡眠 / 关机代替），解锁器会在重启时自动运行；"
+                    "重启后若仍显示未开核，再点“重新检查”，详情见下方运行日志。")
+        if log.get("exists"):
+            if log.get("after_deploy") is False:
+                base = (f"⚠ 开机解锁记录：loader.log 仍是部署前的旧记录（最后写入 {log.get('mtime_str')}）"
+                        "—— 部署后的重启没运行解锁器。")
+            else:
+                base = (f"⚠ 开机解锁记录：本次开机没有运行解锁器 —— loader.log 还是之前那次开机的记录"
+                        f"（最后写入 {log.get('mtime_str')}）。")
+        else:
+            base = ("⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log —— 重启时解锁器没被执行"
+                    "（启动项未生效或 Secure Boot 仍开启）。")
+        if oneshot:
+            if not rearm_task_ready(bd):
+                return ("\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，且开机自检任务缺失/被禁用 —— 下次开机不会触发解锁器；"
+                        "请点“重新部署（修复启动项）”重装触发任务，详情见下方运行日志。")
+            if fw.get("ok") and not exists:
+                return ("\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，且固件里已找不到 NVUEFI-Unlocker 启动项"
+                        + (f"（记录 {gshow}）" if gshow else "")
+                        + " —— 启动项被固件清理 / 被 BIOS 重置了启动顺序，无法触发解锁器；"
+                          "请点“重新部署（修复启动项）”重建，详情见下方运行日志。")
+            if fw.get("ok") and pos < 0:
+                return ("\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，NVUEFI-Unlocker 启动项已不在启动顺序里"
+                        "（一次性 BootNext 仍可直接调用它，但本次没经过解锁器）；"
+                        "请点“重新部署（修复启动项）”重建启动顺序与一次性触发，详情见下方运行日志。")
+            if fw.get("ok") and loader_never_ran_since_deploy(bd):
+                return ("\n" + base + "本机固件没有执行一次性触发（BootNext）：启动项与开机自检任务都在，"
+                        "但重启时固件没有先进入解锁器（部分主板不支持 BootNext）。"
+                        "请点“开始开核 →”/“重新部署（修复启动项）”，程序会自动改用兼容模式（把 NVUEFI-Unlocker 置顶），"
+                        "重启即可生效；详情见下方运行日志。")
+            return ("\n" + base + "解锁器本次开机没有运行：多为重启太快 —— 开机自检任务在开机约 15 秒后才把下一次 BootNext 写好，"
+                    "或被安全软件/优化软件拦截了该任务。进入桌面等 15 秒以上再重启一次；仍不行请点“重新部署（修复启动项）”，"
+                    "详情见下方运行日志。")
+        # 旧版置顶 / 兼容模式（每次开机先运行解锁器）
+        if fw.get("ok") and pos > 0:
+            if compat:
+                return ("\n" + base + f"兼容模式下 NVUEFI-Unlocker 排在第 {pos + 1} 位（应固定在启动顺序第 1 位）"
+                        "—— 被其它启动项（Windows Boot Manager / 固件新增项）顶到后面了，请点“重新部署（修复启动项）”。")
+            return (f"\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，且启动项 NVUEFI-Unlocker 排在第 {pos + 1} 位"
+                    " —— 重启时没被执行，请重新部署修复。")
+        if fw.get("ok") and pos < 0:
+            if exists:
+                tail = ("NVUEFI 分区上没有 loader.log —— 固件里还有 NVUEFI-Unlocker 启动项，但已不在启动顺序里"
+                        "（被 Windows / BIOS 调回默认顺序，开机不会运行解锁器）；"
+                        "请点“重新部署（修复启动项）”重建并升级为一次性触发（防启动循环），详情见下方运行日志。")
+            else:
+                tail = ("没有 loader.log，固件里也没有 NVUEFI-Unlocker 启动项" + (f"（记录 {gshow}）" if gshow else "")
+                        + " —— 启动项已被删除/丢失（旧版反复重启后常被固件清理，或 BIOS 重置了启动顺序）；"
+                          "请点“重新部署（修复启动项）”重建并升级为一次性触发，详情见下方运行日志。")
+            return "\n⚠ 开机解锁记录：" + tail
+        if fw.get("ok") and pos == 0:
+            if compat:
+                return ("\n" + base + "兼容模式下 NVUEFI-Unlocker 已在启动顺序第 1 位（每次开机先运行解锁器），但解锁器仍未运行："
+                        "多为 Secure Boot（安全启动）仍开启，固件拒绝加载未签名的 EFI 程序；请先重启进 BIOS 关闭 Secure Boot，"
+                        "再重新部署；详情见下方运行日志。")
+            return ("\n" + base + "NVUEFI-Unlocker 已在启动顺序第 1 位，但解锁器仍未运行：多为 Secure Boot（安全启动）仍开启，"
+                    "固件拒绝加载未签名的 EFI 程序；请先重启进 BIOS 关闭 Secure Boot，再重新部署；详情见下方运行日志。")
+        return "\n" + base + "请重新部署（修复启动项），详情见下方运行日志。"
+
+    # ============ 情况 2：本次开机解锁器运行过，但结果仍是未解锁 ============
     if log.get("after_deploy") is False:
         return (f"\n⚠ 开机解锁记录：loader.log 仍是部署前的旧记录（最后写入 {log.get('mtime_str')}）—— 部署后的重启没运行解锁器，详情见下方运行日志。")
     oc = log.get("outcome")
     if oc == "unlocked":
         return ("\n⚠ 开机解锁记录：解锁器本次已成功解锁（loader.log: unlock=true），进 Windows 后被平台复位/掉电清除；请用关机再开机冷启动、不要睡眠，详情见运行日志。")
     if oc == "not_unlocked":
-        return ("\n⚠ 开机解锁记录：解锁器已运行但本卡未生效（loader.log: unlock=false）；请把 X:\\loader.log 发我，详情见运行日志。")
+        return ("\n⚠ 开机解锁记录：解锁器已运行但本卡未生效（loader.log: unlock=false）；请把 X://loader.log 发我，详情见运行日志。")
     if oc == "aborted":
         return "\n⚠ 开机解锁记录：解锁器在 5 秒倒计时内被按键中止，本次开机没有执行解锁；重启时请不要按键。"
     if oc == "skipped":
-        return ("\n⚠ 开机解锁记录：解锁器已运行但跳过了本显卡（未找到对应家族载荷）；请重新部署并把 X:\\loader.log 发我。")
+        return ("\n⚠ 开机解锁记录：解锁器已运行但跳过了本显卡（未找到对应家族载荷）；请重新部署并把 X://loader.log 发我。")
     if oc == "confirm_only":
         return "\n⚠ 开机解锁记录：解锁器只走到确认屏、事务未完成（倒计时被中止或中途退出）；重启时不要按键，详情见运行日志。"
     return ""
@@ -1145,12 +1475,40 @@ def boot_diag_log_lines(bd, unlocked=False):
     if fw.get("ok"):
         names = [it.get("desc") or it.get("guid") for it in (fw.get("order") or [])]
         out.append("固件启动顺序：" + " → ".join(names[:6]) + (" …" if len(names) > 6 else ""))
-        if fw.get("our_pos", -1) < 0:
-            out.append("    ⚠ 固件启动顺序里没有 NVUEFI-Unlocker 启动项（开机不会自动解锁）→ 点“开始开核 →”重新部署修复。")
-        elif fw.get("our_pos", -1) > 0:
-            out.append(f"    ⚠ NVUEFI-Unlocker 在启动顺序第 {fw['our_pos'] + 1} 位，不在第一位（可能被其它启动项抢先）→ 重新部署可置顶。")
+        pos, exists = _fw_entry_state(fw)
+        gshow = fw.get("expected_guid") or fw.get("our_guid") or ""
+        if bd.get("oneshot"):
+            if pos >= 0:
+                out.append(f"    ✔ NVUEFI-Unlocker 位于启动顺序第 {pos + 1} 位（一次性触发：平时不影响默认启动，由 BootNext 按需进入）")
+            elif exists:
+                out.append("    ⚠ NVUEFI-Unlocker 启动项仍在固件中，但已不在启动顺序里（一次性 BootNext 仍可直接调用它）→ 反复未触发请重新部署。")
+            else:
+                out.append("    ⚠ 固件里没有 NVUEFI-Unlocker 启动项" + (f"（记录 {gshow}）" if gshow else "")
+                           + "（已被删除/丢失）→ 点“重新部署（修复启动项）”重建。")
+            if fw.get("desc_changed"):
+                out.append(f"    （固件里的描述已被改写为“{fw.get('our_desc') or '?'}”，已按 GUID 识别）")
+            if not rearm_task_ready(bd):
+                out.append("    ⚠ 开机自检任务缺失或被禁用 → 下次开机不会触发解锁器，请点“重新部署（修复启动项）”。")
+            else:
+                out.append(f"    ✔ 开机自检任务：{bd.get('rearm_task')}（每次进入 Windows 后重新标记下一次一次性触发）")
+            if fw.get("bootsequence"):
+                out.append("    当前一次性 BootNext → " + str(fw.get("bootsequence")))
+        elif pos < 0:
+            if exists:
+                out.append("    ⚠ NVUEFI-Unlocker 启动项仍在固件中，但已不在启动顺序里（开机不会运行解锁器）→ 点“重新部署（修复启动项）”重建。")
+            else:
+                out.append("    ⚠ 固件里没有 NVUEFI-Unlocker 启动项" + (f"（记录 {gshow}）" if gshow else "")
+                           + "（已被删除/丢失）→ 点“重新部署（修复启动项）”重建并升级为一次性触发（防启动循环）。")
+        elif pos > 0:
+            if bd.get("compat"):
+                out.append(f"    ⚠ 兼容模式下 NVUEFI-Unlocker 在第 {pos + 1} 位（应固定第 1 位）→ 被其它启动项顶到后面了，请重新部署。")
+            else:
+                out.append(f"    ⚠ NVUEFI-Unlocker 在启动顺序第 {pos + 1} 位（旧版置顶方式）→ 重新部署可升级为一次性触发。")
         else:
-            out.append("    ✔ NVUEFI-Unlocker 位于固件启动顺序第 1 位")
+            if bd.get("compat"):
+                out.append("    ✔ NVUEFI-Unlocker 位于固件启动顺序第 1 位（兼容模式：置顶触发，每次开机先运行解锁器）")
+            else:
+                out.append("    ✔ NVUEFI-Unlocker 位于固件启动顺序第 1 位（旧版置顶方式：每次开机都先运行解锁器）")
     elif mode != "none":
         out.append("固件启动顺序：读取失败（" + (fw.get("error") or "未知") + "）")
     if log.get("exists"):
@@ -1179,16 +1537,41 @@ def boot_diag_report_lines(bd, unlocked=False):
     L.append(f"部署记录：{mode}" + (f" · 部署时间 {str(bd.get('deployed_at') or '').replace('T', ' ')}" if bd.get("deployed_at") else "")
              + (f" · NVUEFI 分区 {bd.get('letter')}" if bd.get("letter") else ""))
     if fw.get("ok"):
+        pos, exists = _fw_entry_state(fw)
+        gshow = fw.get("expected_guid") or fw.get("our_guid") or ""
         for idx, it in enumerate((fw.get("order") or [])[:8]):
             nm = it.get("desc") or "(无描述)"
-            mark = "  ← NVUEFI-Unlocker" if idx == fw.get("our_pos") else ""
+            mark = "  ← NVUEFI-Unlocker" if idx == pos else ""
             L.append(f"  启动顺序[{idx}] {nm}{mark}")
-        if fw.get("our_pos", -1) < 0:
-            L.append("  ⚠ 启动顺序里没有 NVUEFI-Unlocker 启动项")
-        elif fw.get("our_pos", -1) > 0:
-            L.append(f"  ⚠ NVUEFI-Unlocker 不在第一位（第 {fw['our_pos'] + 1} 位）")
+        if pos < 0:
+            if exists:
+                L.append("  ⚠ 启动顺序里没有 NVUEFI-Unlocker 启动项（启动项仍在固件中，但已掉出启动顺序）")
+                L.append("    → 开机不会自动运行解锁器；请点“重新部署（修复启动项）”重建")
+            else:
+                L.append("  ⚠ 启动顺序里没有 NVUEFI-Unlocker 启动项")
+                L.append("    固件里已找不到该启动项" + (f"（部署记录的 GUID：{gshow}）" if gshow else "")
+                         + "：可能被固件清理（反复重启后）或 BIOS 重置了启动顺序")
+                L.append("    → 请点“重新部署（修复启动项）”重建（并升级为一次性触发，防启动循环）")
+        elif bd.get("oneshot"):
+            L.append(f"  NVUEFI-Unlocker 第 {pos + 1} 位（一次性触发，位置正常）")
+        elif pos > 0:
+            if bd.get("compat"):
+                L.append(f"  ⚠ 兼容模式下 NVUEFI-Unlocker 不在第一位（第 {pos + 1} 位，应固定第 1 位）")
+            else:
+                L.append(f"  ⚠ NVUEFI-Unlocker 不在第一位（第 {pos + 1} 位，旧版置顶方式）")
+        else:
+            if bd.get("compat"):
+                L.append("  NVUEFI-Unlocker 第 1 位（兼容模式：置顶触发，每次开机先运行解锁器）")
+            else:
+                L.append("  NVUEFI-Unlocker 第 1 位（旧版置顶方式：每次开机都先运行解锁器）")
+        if pos >= 0 and fw.get("desc_changed"):
+            L.append(f"  （固件里的描述已被改写为“{fw.get('our_desc') or '?'}”，已按 GUID 识别）")
     else:
         L.append("  启动顺序：读取失败（" + (fw.get("error") or "未知") + "）")
+    if bd.get("oneshot"):
+        L.append(f"开机触发方式：一次性 BootNext + 开机自检任务（{bd.get('rearm_task') or '未安装'}）")
+        if fw.get("bootsequence"):
+            L.append("  当前 BootNext：" + str(fw.get("bootsequence")))
     if log.get("exists"):
         L.append(f"loader.log：存在（{log['size']} 字节，写入于 {log['mtime_str']}）")
         L.append(f"  判定：{log.get('summary') or '--'}")
@@ -1244,7 +1627,11 @@ $ErrorActionPreference = 'Stop'
 function Emit([string]$k, [string]$v) { Write-Output ($k + '=' + $v) }
 function Run-Dp([string]$txt) {
   $f = Join-Path $env:TEMP ('nvu_dp_' + [guid]::NewGuid().ToString('N') + '.txt')
-  Set-Content -Path $f -Value $txt -Encoding ASCII -Force
+  try { Set-Content -Path $f -Value $txt -Encoding ASCII -Force -ErrorAction Stop }
+  catch {
+    $f = Join-Path $env:SystemRoot ('Temp\nvu_dp_' + [guid]::NewGuid().ToString('N') + '.txt')
+    try { Set-Content -Path $f -Value $txt -Encoding ASCII -Force -ErrorAction Stop } catch { return ('diskpart script write failed: ' + $_.Exception.Message) }
+  }
   $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   $o = ''
   try { $o = (& diskpart.exe /s $f 2>&1 | Out-String) } catch { $o = [string]$_.Exception.Message }
@@ -1255,6 +1642,14 @@ function Run-Dp([string]$txt) {
 function Dp-Tail([string]$o) {
   if (-not $o) { return '' }
   return (($o -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^(Microsoft DiskPart|Copyright|On computer|DISKPART>)' } | Select-Object -Last 3) -join ' / ')
+}
+function Dp-FailedReason([string]$o) {
+  if (-not $o) { return 'no output' }
+  $lines = @($o -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^(Microsoft DiskPart|Copyright|On computer|DISKPART>)' })
+  $keys = @('Virtual Disk Service','not enough','insufficient','denied','protected','not supported','dynamic','BitLocker','encrypted','shrink','extend','format','assign','error','failed','invalid','cannot')
+  $hit = @($lines | Where-Object { $s = $_; @($keys | Where-Object { $s -match $_ }).Count -gt 0 })
+  if ($hit.Count -gt 0) { return (($hit | Select-Object -Last 3) -join ' / ') }
+  return (($lines | Select-Object -Last 3) -join ' / ')
 }
 $script:VolMap = @{}
 function Add-Vol($letter, $fs, $free, $size, $label, [string]$src) {
@@ -1272,7 +1667,7 @@ function Add-Vol($letter, $fs, $free, $size, $label, [string]$src) {
 }
 function Get-FixedVols {
   $script:VolMap = @{}
-  # 1) .NET DriveInfo：不依赖 WMI / Storage 模块
+  # 1) .NET DriveInfo: does not depend on WMI / Storage module
   try {
     foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
       try {
@@ -1292,7 +1687,7 @@ function Get-FixedVols {
       } catch {}
     }
   } catch {}
-  # 3) Win32_LogicalDisk（CIM 与旧 WMI）
+  # 3) Win32_LogicalDisk (CIM and legacy WMI)
   try {
     foreach ($d in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
       try { Add-Vol $d.DeviceID $d.FileSystem $d.FreeSpace $d.Size $d.VolumeName 'cim' } catch {}
@@ -1327,7 +1722,7 @@ function Get-FreeLetter {
       } catch {}
     }
   } catch {}
-  foreach ($L in @('X','Y','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F')) {
+  foreach ($L in @('X','Y','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F','E','D')) {
     if (-not $used.ContainsKey($L)) {
       $exists = $false
       try { $exists = Test-Path ($L + ':\') } catch {}
@@ -1335,6 +1730,56 @@ function Get-FreeLetter {
     }
   }
   return $null
+}
+function Wait-Letter([string]$letter, [int]$sec = 8) {
+  for ($i = 0; $i -lt ($sec * 2); $i++) {
+    try { if (Test-Path ($letter + ':\')) { return $true } } catch {}
+    Start-Sleep -Milliseconds 500
+  }
+  return $false
+}
+function Try-MountNewVolume([string]$letter) {
+  # A freshly created FAT32 volume may exist without a drive letter (diskpart assign lag).
+  try {
+    $vs = @(Get-CimInstance Win32_Volume -ErrorAction Stop | Where-Object { $_.Label -eq 'NVUEFI' -and (-not $_.DriveLetter) })
+    foreach ($v in $vs) {
+      try {
+        $r = Invoke-CimMethod -InputObject $v -MethodName AddMountPoint -Arguments @{ path = ($letter + ':\') } -ErrorAction Stop
+        if ($r -and [int]$r.ReturnValue -eq 0 -and (Wait-Letter $letter 4)) { return $true }
+      } catch {}
+      try { $null = Run-Dp ("select volume=$($v.DeviceID)`r`nassign letter=$letter`r`nexit`r`n") } catch {}
+      if (Wait-Letter $letter 4) { return $true }
+    }
+  } catch {}
+  return (Wait-Letter $letter 2)
+}
+function Test-BitLockerOn([string]$dl) {
+  try {
+    $b = Get-BitLockerVolume -MountPoint ($dl + ':') -ErrorAction Stop
+    if ($b) {
+      if ($b.ProtectionStatus -eq 'On' -or $b.VolumeStatus -eq 'FullyEncrypted' -or ([int]$b.EncryptionPercentage -gt 0 -and [int]$b.EncryptionPercentage -lt 100)) { return $true }
+    }
+  } catch {}
+  return $false
+}
+function Get-VolNote([string]$dl) {
+  $n = @()
+  if (Test-BitLockerOn $dl) { $n += 'bitlocker=on' }
+  try {
+    $p = Get-Partition -DriveLetter $dl -ErrorAction Stop | Select-Object -First 1
+    if ($p) {
+      try {
+        $d = Get-Disk -Number $p.DiskNumber -ErrorAction Stop
+        if ($d.PartitionStyle -eq 'MBR') {
+          $prim = @(Get-Partition -DiskNumber $p.DiskNumber -ErrorAction Stop | Where-Object { $_.Type -eq 'Primary' -or $_.IsActive })
+          if ($prim.Count -ge 4) { $n += 'mbr-primary=4' }
+        }
+        if ($d.IsReadOnly) { $n += 'disk=readonly' }
+      } catch {}
+    }
+  } catch {}
+  if ($n.Count -gt 0) { return ('[' + ($n -join ',') + ']') }
+  return ''
 }
 function Resolve-PartIds([string]$dl) {
   try {
@@ -1350,12 +1795,15 @@ function Resolve-PartIds([string]$dl) {
   } catch {}
   return $null
 }
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$budgetSec = 240
+$minMB = 192
 try {
   $vols = @(Get-FixedVols)
-  # 1) 复用已有 NVUEFI 分区（按卷标，或退而按根目录里已有 EFI\BOOT\BOOTX64.EFI 的小 FAT32 卷）
+  # 1) reuse an existing NVUEFI partition (by label prefix, or a small FAT32 volume that already holds our EFI loader)
   $nv = $null
   foreach ($v in $vols) {
-    if ($v.Label -eq 'NVUEFI' -and $v.FileSystem -eq 'FAT32') { $nv = $v; break }
+    if ($v.FileSystem -eq 'FAT32' -and $v.Label -match '^NVUEFI') { $nv = $v; break }
   }
   if (-not $nv) {
     foreach ($v in $vols) {
@@ -1371,13 +1819,40 @@ try {
     if ($ids) { if ($ids.Disk) { Emit 'DISKN' $ids.Disk }; if ($ids.Part) { Emit 'PARTN' $ids.Part } }
     exit 0
   }
-  $need = [int64]$SizeMB * 1MB
-  $pad = [int64]256 * 1MB
+  # 1b) an NVUEFI-labelled volume that is not FAT32 (e.g. an interrupted earlier format): format it in place and reuse
+  $broken = $null
+  foreach ($v in $vols) {
+    if ($v.Label -match '^NVUEFI' -and $v.FileSystem -ne 'FAT32') { $broken = $v; break }
+  }
+  if ($broken) {
+    $bl = $broken.Letter
+    [void](Run-Dp ("select volume=$bl`r`nformat fs=fat32 quick label=NVUEFI`r`nexit`r`n"))
+    Start-Sleep -Milliseconds 800
+    $fmtOk = $false
+    try {
+      if (Test-Path ($bl + ':\')) {
+        $pf2 = Join-Path ($bl + ':\') 'nvu_probe.tmp'
+        Set-Content -Path $pf2 -Value 'ok' -Encoding ASCII -Force -ErrorAction Stop
+        Remove-Item $pf2 -Force -ErrorAction SilentlyContinue
+        $fmtOk = $true
+      }
+    } catch { $fmtOk = $false }
+    if ($fmtOk) {
+      $ids = Resolve-PartIds $bl
+      Emit 'RESULT' 'REUSE'
+      Emit 'LETTER' $bl
+      if ($ids) { if ($ids.Disk) { Emit 'DISKN' $ids.Disk }; if ($ids.Part) { Emit 'PARTN' $ids.Part } }
+      Emit 'REFORMATTED' '1'
+      exit 0
+    }
+  }
+  $minNeed = [int64]$minMB * 1MB
+  $pad = [int64]16 * 1MB
   $errs = @()
-  # 2) 候选盘符：枚举到的 NTFS 卷（已知剩余空间大的排前）+ 直接探测 C..L 盘符（枚举失败时也不影响）
+  # 2) NTFS fixed volumes with at least $minMB free (512 MB not required: size ladders below shrink further)
   $cands = @()
   $seen = @{}
-  $good = @($vols | Where-Object { $_.FileSystem -eq 'NTFS' -and $_.Free -gt ($need + $pad) } | Sort-Object Free -Descending)
+  $good = @($vols | Where-Object { $_.FileSystem -eq 'NTFS' -and $_.Free -gt ($minNeed + $pad) } | Sort-Object Free -Descending)
   $rest = @($vols | Where-Object { $_.FileSystem -eq 'NTFS' } | Sort-Object Letter)
   foreach ($v in @($good + $rest)) {
     if (-not $seen.ContainsKey($v.Letter)) { $seen[$v.Letter] = $true; $cands += $v.Letter }
@@ -1386,6 +1861,14 @@ try {
     if (-not $seen.ContainsKey($L)) {
       $okp = $false
       try { $okp = Test-Path ($L + ':\') } catch {}
+      if ($okp) {
+        # skip removable / optical drives and non-NTFS volumes (diskpart shrink needs NTFS)
+        try {
+          $di2 = New-Object System.IO.DriveInfo($L + ':\')
+          if ($di2.IsReady -and $di2.DriveType -ne [System.IO.DriveType]::Fixed) { $okp = $false }
+          if ($di2.IsReady -and $di2.DriveFormat -and $di2.DriveFormat -ne 'NTFS') { $okp = $false }
+        } catch {}
+      }
       if ($okp) { $seen[$L] = $true; $cands += $L }
     }
   }
@@ -1393,9 +1876,16 @@ try {
     $errs += ("{0}: {1} free={2:N2}GB size={3:N1}GB [{4}]" -f $v.Letter, $v.FileSystem, ($v.Free / 1GB), ($v.Size / 1GB), $v.Source.Trim(','))
   }
   foreach ($dl in $cands) {
+    if ($sw.Elapsed.TotalSeconds -gt $budgetSec) { $errs += ('time budget exceeded (' + $budgetSec + 's): ' + $dl + ' not tried'); break }
     $letter = Get-FreeLetter
     if (-not $letter) { $errs += 'no free drive letter available'; break }
-    # ---- 方法 A：Storage cmdlets（Get-Partition / Resize-Partition / Format-Volume）
+    $freeMB = -1
+    try {
+      $di = New-Object System.IO.DriveInfo($dl + ':\')
+      if ($di.IsReady) { $freeMB = [int64][math]::Floor($di.AvailableFreeSpace / 1MB) }
+    } catch {}
+    $slotFree = $freeMB
+    # ---- Method A: Storage cmdlets (Get-Partition / Resize-Partition / New-Partition / Format-Volume)
     $didShrink = $false
     $np = $null
     $errA = ''
@@ -1403,30 +1893,51 @@ try {
       $p = Get-Partition -DriveLetter $dl -ErrorAction Stop | Where-Object { $_.Type -eq 'Basic' } | Select-Object -First 1
       if (-not $p) { throw 'no basic partition' }
       $sup = Get-PartitionSupportedSize -DriveLetter $dl -ErrorAction Stop
-      $newSize = [int64]([math]::Floor(($p.Size - $need) / 1MB) * 1MB)
-      if ($newSize -lt $sup.SizeMin) { throw ('shrink below minimum (shrinkable=' + [math]::Round(($p.Size - $sup.SizeMin) / 1GB, 2) + 'GB)') }
+      $shrinkableMB = [int64][math]::Floor((([int64]$p.Size - [int64]$sup.SizeMin) / 1MB))
+      $tryMB = [int][math]::Min($SizeMB, [int]($shrinkableMB - 16))
+      if ($tryMB -lt $minMB) { throw ('not enough shrinkable space (shrinkable=' + $shrinkableMB + 'MB, need>=' + ($minMB + 16) + 'MB)') }
+      $newSize = [int64]([math]::Floor((([int64]$p.Size - ([int64]$tryMB * 1MB)) / 1MB)) * 1MB)
+      if ($newSize -lt [int64]$sup.SizeMin) { $newSize = [int64]$sup.SizeMin }
+      $partBytes = [int64]$p.Size - $newSize
+      if ($partBytes -lt $minNeed) { throw ('space after shrink too small (' + [math]::Floor($partBytes / 1MB) + 'MB)') }
       Resize-Partition -DriveLetter $dl -Size $newSize -ErrorAction Stop
       $didShrink = $true
-      $np = New-Partition -DiskNumber $p.DiskNumber -Offset ($p.Offset + $newSize) -Size $need -DriveLetter $letter -ErrorAction Stop
+      $slotFree = [int64][math]::Floor($partBytes / 1MB)
+      $np = New-Partition -DiskNumber $p.DiskNumber -Offset ([int64]$p.Offset + $newSize) -Size $partBytes -DriveLetter $letter -ErrorAction Stop
       Format-Volume -Partition $np -FileSystem FAT32 -NewFileSystemLabel 'NVUEFI' -Confirm:$false -Force -ErrorAction Stop | Out-Null
+      if (-not (Wait-Letter $letter 8)) { throw ('new volume ' + $letter + ': not accessible after format') }
       Emit 'RESULT' 'CREATED'
       Emit 'LETTER' ([string]$letter)
       Emit 'DISKN' ([string]$np.DiskNumber)
       Emit 'PARTN' ([string]$np.PartitionNumber)
       Emit 'SRC_LETTER' $dl
+      Emit 'SIZE_MB' ([string]$tryMB)
       Emit 'METHOD' 'storage'
       exit 0
     } catch {
       $errA = $_.Exception.Message
       if ($np) { try { Remove-Partition -DiskNumber $np.DiskNumber -PartitionNumber $np.PartitionNumber -Confirm:$false -ErrorAction SilentlyContinue } catch {} }
       if ($didShrink) { try { $mx = (Get-PartitionSupportedSize -DriveLetter $dl).SizeMax; Resize-Partition -DriveLetter $dl -Size $mx -ErrorAction SilentlyContinue } catch {} }
+      $slotFree = $freeMB
+      Start-Sleep -Milliseconds 300
     }
-    # ---- 方法 B：diskpart（不依赖 Storage 模块 / WMI，对文件系统未知的盘也直接尝试）
-    $dpOut = ''
-    try {
-      $dpTxt = "select volume=$dl`r`nshrink desired=$SizeMB minimum=$SizeMB`r`ncreate partition primary size=$SizeMB`r`nformat fs=fat32 quick label=NVUEFI`r`nassign letter=$letter`r`nexit`r`n"
+    # ---- Method B: diskpart with a size ladder (512 -> 448 -> ... -> 192 MB)
+    $planB = @()
+    foreach ($x in @($SizeMB, 448, 384, 320, 256, 192)) {
+      if ($x -lt $minMB -or $x -gt $SizeMB) { continue }
+      if ($slotFree -gt 0 -and $x -gt ($slotFree - 8)) { continue }
+      if ($planB -notcontains $x) { $planB += $x }
+    }
+    if ($planB.Count -eq 0) { $planB = @($minMB) }
+    $tried = @()
+    $createdOk = $false
+    foreach ($m in $planB) {
+      if ($sw.Elapsed.TotalSeconds -gt $budgetSec) { $tried += ('time budget exceeded (' + $budgetSec + 's)'); break }
+      $dpTxt = "select volume=$dl`r`nshrink desired=$m minimum=$m`r`ncreate partition primary size=$m`r`nformat fs=fat32 quick label=NVUEFI`r`nassign letter=$letter`r`nexit`r`n"
       $dpOut = Run-Dp $dpTxt
-      Start-Sleep -Milliseconds 900
+      if (-not (Wait-Letter $letter 8)) {
+        if (Try-MountNewVolume $letter) { Start-Sleep -Milliseconds 500 }
+      }
       $okNew = $false
       try {
         if (Test-Path ($letter + ':\')) {
@@ -1442,15 +1953,20 @@ try {
         Emit 'LETTER' ([string]$letter)
         if ($ids) { if ($ids.Disk) { Emit 'DISKN' $ids.Disk }; if ($ids.Part) { Emit 'PARTN' $ids.Part } }
         Emit 'SRC_LETTER' $dl
+        Emit 'SIZE_MB' ([string]$m)
         Emit 'METHOD' 'diskpart'
+        $createdOk = $true
         exit 0
       }
-      # 尽力回滚：删掉半成品分区并扩回源分区
+      $tried += ("size=${m}MB=" + (Dp-FailedReason $dpOut))
+      # rollback any half-created volume on $letter, then give the space back to $dl
       [void](Run-Dp ("select volume=$letter`r`ndelete partition override`r`nexit`r`n"))
       [void](Run-Dp ("select volume=$dl`r`nextend`r`nexit`r`n"))
-      $errs += ($dl + ': storage=[' + $errA + '] diskpart=[' + (Dp-Tail $dpOut) + ']')
-    } catch {
-      $errs += ($dl + ': storage=[' + $errA + '] diskpart=[' + $_.Exception.Message + ']')
+      Start-Sleep -Milliseconds 400
+    }
+    if (-not $createdOk) {
+      $note = Get-VolNote $dl
+      $errs += ("{0}: freeMB={1} storage=[{2}] diskpart=[{3}]{4}" -f $dl, $freeMB, $errA, ($tried -join ' ; '), $note)
     }
   }
   Emit 'RESULT' 'NOSPACE'
@@ -1462,6 +1978,7 @@ try {
   exit 1
 }
 """
+
 
 PS_REMOVE_PARTITION = r"""
 param([int]$DiskNumber = -1, [int]$PartitionNumber = -1, [string]$Letter = '', [string]$SrcLetter = '')
@@ -1589,9 +2106,143 @@ def bcd(args, timeout=60):
     return rc, (out or "") + (err or "")
 
 
+def firmware_probe():
+    """探测固件启动环境：UEFI / Legacy(CSM) 以及 {fwbootmgr} 是否可读。
+
+    不能只凭 bcdedit /enum {fwbootmgr} 失败就断言“不是 UEFI”：个别机器上系统是 UEFI
+    启动，但 bcdedit 读固件启动变量会失败（安全软件拦截、BCD 存储异常、固件不开放变量等）。
+    这里结合注册表 PEFirmwareType（1=Legacy/BIOS，2=UEFI）+ bcdedit 结果分类：
+      kind = uefi           {fwbootmgr} 可读，正常 UEFI 启动
+             legacy         PEFirmwareType=1（Legacy/BIOS 启动）且 {fwbootmgr} 不可读
+             uefi-bcd-error PEFirmwareType=2（UEFI 启动）但 {fwbootmgr} 读不出来
+             unknown        注册表没有 PEFirmwareType 且 bcdedit 失败，无法判断
+    """
+    pe = None
+    try:
+        v = reg_get(r"SYSTEM\CurrentControlSet\Control", "PEFirmwareType")
+        if v is not None:
+            pe = int(v)
+    except Exception:
+        pe = None
+    try:
+        rc, out = bcd(["/enum", "{fwbootmgr}"])
+    except Exception as e:
+        rc, out = -1, str(e)
+    out = out or ""
+    fw_ok = rc == 0 and ("{fwbootmgr}" in out or "displayorder" in out)
+    err = "" if fw_ok else re.sub(r"\s+", " ", out.strip()).rstrip("。. ")[:200]
+    if fw_ok:
+        kind = "uefi"
+    elif pe == 1:
+        kind = "legacy"
+    elif pe == 2:
+        kind = "uefi-bcd-error"
+    else:
+        kind = "unknown"
+    return {"ok": fw_ok, "kind": kind, "pe_type": pe, "bcd_rc": rc, "bcd_error": err}
+
+
 def fw_has_bootmgr():
-    rc, out = bcd(["/enum", "{fwbootmgr}"])
-    return rc == 0 and ("{fwbootmgr}" in out or "displayorder" in out)
+    return firmware_probe()["ok"]
+
+
+def firmware_probe_text(probe):
+    """把 firmware_probe() 的结果整理成一行诊断文字（报告 / 日志用）。"""
+    probe = probe or {}
+    k = probe.get("kind", "unknown")
+    pe = probe.get("pe_type")
+    pe_s = {1: "1（Legacy/BIOS）", 2: "2（UEFI）"}.get(pe, "未知")
+    err = probe.get("bcd_error") or "无输出"
+    if k == "uefi":
+        return f"UEFI（{{fwbootmgr}} 可读，PEFirmwareType={pe_s}）"
+    if k == "legacy":
+        return f"Legacy/BIOS 启动（PEFirmwareType={pe_s}，{{fwbootmgr}} 不可用）"
+    if k == "uefi-bcd-error":
+        return f"UEFI 启动，但 {{fwbootmgr}} 读取失败（PEFirmwareType={pe_s}：{err}）"
+    return f"未知（PEFirmwareType={pe_s}，{{fwbootmgr}} 读取失败：{err}）"
+
+
+def uefi_requirement_message(probe):
+    """启动方式不满足（非 UEFI / 固件启动管理器读不出来）时给用户的可操作说明。"""
+    probe = probe or {}
+    k = probe.get("kind")
+    err = probe.get("bcd_error") or ""
+    if k == "legacy":
+        return ("当前系统是以 Legacy/BIOS（CSM）方式启动的，未检测到 UEFI 固件启动管理器。\n"
+                "解锁器是 UEFI 程序（.efi），只能由 UEFI 固件加载；Legacy/MBR 启动的 Windows 无法直接开核。\n\n"
+                "可行的修复是把系统改为 UEFI 启动（操作有风险，请先备份重要数据 / 建还原点）：\n"
+                "  ① 开机进 BIOS/UEFI：关闭 CSM（兼容模式），启动模式设为 UEFI Only；\n"
+                "  ② 管理员命令行执行：mbr2gpt /validate /disk:N /allowFullOS\n"
+                "     校验通过后执行：mbr2gpt /convert /disk:N /allowFullOS\n"
+                "     （N 为系统盘编号，可在“磁盘管理”看；无损把 MBR 转 GPT，需系统盘符合转换条件）；\n"
+                "  ③ 重启进系统后按 Win+R 运行 msinfo32，确认“BIOS 模式 = UEFI”，再打开本工具开核。\n"
+                "若主板不支持 UEFI 或不想转换，本工具无法在此机器上开核。")
+    if k == "uefi-bcd-error":
+        return ("系统是以 UEFI 模式启动的，但读取 UEFI 固件启动管理器（{fwbootmgr}）失败"
+                + (f"：{err}" if err else "") + "。\n"
+                "常见原因：安全软件/系统策略拦截 bcdedit、BCD 存储异常、或主板固件不开放启动变量。\n"
+                "请以管理员身份打开命令提示符执行：bcdedit /enum {fwbootmgr}\n"
+                "· 若能看到启动顺序：重试本工具；仍失败请把本提示完整内容发给作者；\n"
+                "· 若同样报错：先备份 BCD（bcdedit /export C:" + chr(92) + "bcdbackup），再尝试 sfc /scannow、\n"
+                "  检查安全软件拦截；BIOS 里关闭 CSM / 更新主板固件后重试。")
+    return ("未检测到 UEFI 固件启动管理器（可能是 Legacy/BIOS 启动、MBR 磁盘，或固件启动变量不可读）。\n"
+            "本工具仅支持 UEFI 启动的 Windows 10/11 x64。\n"
+            "请按 Win+R 运行 msinfo32 查看“BIOS 模式”：\n"
+            "· 若是 Legacy：请进 BIOS 关闭 CSM、改为 UEFI 启动（可先用 mbr2gpt 把系统盘转为 GPT）；\n"
+            "· 若是 UEFI：请在管理员命令行运行 bcdedit /enum {fwbootmgr}，把输出反馈给作者。"
+            + (f"\n（bcdedit 返回：{err}）" if err else ""))
+
+
+BOOT_BADGE = {
+    "uefi": ("启动模式：UEFI",
+             "background:#0f2238; color:#7dd3fc; border:1px solid #1e4a6e;"),
+    "legacy": ("启动模式：Legacy（传统）",
+               "background:#2a1d12; color:#fbbf24; border:1px solid #92400e;"),
+    "uefi-bcd-error": ("启动模式：UEFI（固件读取失败）",
+                       "background:#2a1d12; color:#fbbf24; border:1px solid #92400e;"),
+    "unknown": ("启动模式：未知",
+                "background:#1a2233; color:#94a3b8; border:1px solid #334155;"),
+}
+
+
+def boot_mode_badge(probe):
+    """头部小徽章：返回 (显示文本, 样式)，直接看出本机是 UEFI 还是传统 Legacy 启动。"""
+    k = (probe or {}).get("kind") or "unknown"
+    if k not in BOOT_BADGE:
+        k = "unknown"
+    text, qss = BOOT_BADGE[k]
+    return text, qss + " border-radius:10px; padding:3px 10px; font-size:11px; font-weight:600;"
+
+
+def boot_mode_tip(probe):
+    """启动模式徽章的悬停说明：探测详情 + 对开核的影响 / 处理建议。"""
+    probe = probe or {}
+    k = probe.get("kind") or "unknown"
+    if k == "uefi":
+        extra = "系统以 UEFI 模式启动，满足解锁器（.efi）的运行前提。"
+    elif k == "legacy":
+        extra = ("系统以传统 Legacy/BIOS（CSM）方式启动，无法加载 UEFI 解锁器：请进 BIOS 关闭 CSM、"
+                 "设为 UEFI Only，并用 mbr2gpt 把系统盘从 MBR 转为 GPT 后再开核。")
+    elif k == "uefi-bcd-error":
+        extra = ("系统是 UEFI 启动，但读取 {fwbootmgr} 失败（安全软件拦截 / BCD 异常 / 主板固件不开放变量）："
+                 "请以管理员运行 bcdedit /enum {fwbootmgr} 排查。")
+    else:
+        extra = "无法判断启动模式：请按 Win+R 运行 msinfo32 查看“BIOS 模式”。"
+    return firmware_probe_text(probe) + "\n" + extra
+
+
+def load_donate_qr() -> QPixmap:
+    """读取随程序分发的收款码图片（assets/donate_qr.png）。"""
+    for rel in ("assets/donate_qr.png", "donate_qr.png"):
+        p = resource_path(rel)
+        try:
+            if p.is_file():
+                pm = QPixmap(str(p))
+                if not pm.isNull():
+                    return pm
+        except Exception:
+            pass
+    return QPixmap()
 
 
 def fw_entries():
@@ -1619,6 +2270,194 @@ def fw_delete_named(name_sub="NVUEFI-Unlocker"):
             if rc == 0:
                 deleted.append(guid)
     return deleted
+
+
+# ------------------------------------------- one-shot boot trigger (v1.3.7) --
+# 旧版把 NVUEFI-Unlocker 放在固件启动顺序第 1 位：每次开机都先运行解锁器，再由它链式
+# 加载 Windows Boot Manager（bootmgfw.efi）。这在少数机器上会变成无限重启：
+#   · 多 ESP / 残留旧 ESP → 链到错误的 bootmgfw（\BCD 0xc0000003/0xc0000225 等）→ 恢复/重启；
+#   · MSI/AMI 等固件在链载 bootmgfw 时 \BCD 0xc0000034（上游 #208）；
+#   · 解锁事务后 GOP 重建阶段固件复位（上游 #52/#35/#61）；
+#   · winload 阶段 0xc000009a（上游 #146，描述符条数超池）。
+# 解锁状态本身是易失的，必须每次开机重放；但"常驻置顶"会把任何一次链载失败放大成循环。
+# 新方案：固件项只作"惰性项"留在 BootOrder 末尾，每次开机由 Windows 侧开机自检任务用
+# UEFI 的一次性 BootNext（{fwbootmgr} bootsequence）标记"下一次启动先进解锁器"。
+# BootNext 被固件消费后自动清除：即使该次解锁器/链载失败导致复位，下一次启动也会
+# 直接按 BootOrder 进入 Windows Boot Manager —— 最坏只丢一次解锁，不会无限重启。
+
+REARM_TASK = "NvUnlockTool-RearmBootNext"
+
+
+def rearm_cmd_path() -> Path:
+    """开机自检任务执行的批处理（固定路径，计划任务不依赖盘符）。"""
+    return data_dir() / "rearm_bootnext.cmd"
+
+
+def rearm_cmd_text(guid: str) -> str:
+    """生成批处理：把下一次启动标记为一次性进入 NVUEFI-Unlocker（BootNext）。"""
+    g = str(guid or "").strip()
+    if not re.fullmatch(r"\{[0-9a-fA-F-]{36}\}", g):
+        raise ValueError("固件启动项 GUID 格式无效：" + repr(guid))
+    lines = [
+        "@echo off",
+        "rem NvUnlockTool: arm one-shot BootNext so the next start runs the unlocker once.",
+        "rem The firmware consumes BootNext automatically: a failed unlocker boot cannot loop.",
+        "setlocal",
+        f"bcdedit /set {{fwbootmgr}} bootsequence {g} >nul 2>&1",
+        "if not errorlevel 1 exit /b 0",
+        "rem BootNext failed: the entry may have been dropped from BootOrder -> re-append it (lazy, last) and retry",
+        f"bcdedit /set {{fwbootmgr}} displayorder {g} /addlast >nul 2>&1",
+        "for /L %%i in (1,1,20) do (",
+        f"  bcdedit /set {{fwbootmgr}} bootsequence {g} >nul 2>&1",
+        "  if not errorlevel 1 exit /b 0",
+        "  ping -n 2 127.0.0.1 >nul",
+        ")",
+        "exit /b 1",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def parse_fwbootmgr(text: str) -> dict:
+    """解析 bcdedit /enum {fwbootmgr}：displayorder 列表 + 一次性 bootsequence(BootNext)。"""
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    order = []
+    bootseq = ""
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^\s*displayorder\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[i], re.I)
+        if m:
+            order.append(m.group(1).lower())
+            i += 1
+            while i < len(lines):
+                m2 = re.match(r"^\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[i])
+                if not m2:
+                    break
+                order.append(m2.group(1).lower())
+                i += 1
+            continue
+        mb = re.match(r"^\s*bootsequence\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[i], re.I)
+        if mb:
+            bootseq = mb.group(1).lower()
+        i += 1
+    return {"order": order, "bootsequence": bootseq}
+
+
+def _ps_sq(s) -> str:
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def rearm_task_state() -> str:
+    """查询开机自检计划任务状态（Ready/Running/Disabled…）；不存在或查询失败返回空串。"""
+    ps = (
+        f"$t = Get-ScheduledTask -TaskName {_ps_sq(REARM_TASK)} -ErrorAction Stop;"
+        "Write-Output ('{0}|{1}' -f $t.State, $t.TaskPath)"
+    )
+    try:
+        rc, out, err = run_ps_text(ps, timeout=40)
+    except Exception:
+        return ""
+    txt = (out or "").strip()
+    return txt.splitlines()[-1].strip() if (rc == 0 and txt) else ""
+
+
+def rearm_task_ready(bd) -> bool:
+    """诊断用：开机自检任务状态为 Ready/Running 视为就绪（空/Disabled/查询失败视为缺失）。"""
+    st = str(((bd or {}).get("rearm_task") or "")).split("|")[0].strip().lower()
+    return st in ("ready", "running")
+
+
+def register_rearm_task(guid: str):
+    """注册开机自检任务（SYSTEM / AtStartup）：每次进入 Windows 后重新标记下一次启动的
+    一次性 BootNext。返回 (ok, detail)。优先 PowerShell ScheduledTasks，失败回退 schtasks.exe。"""
+    cmd = rearm_cmd_path()
+    try:
+        cmd.write_text(rearm_cmd_text(guid), encoding="ascii", newline="")
+    except Exception as e:
+        return False, f"写入触发脚本失败：{e}"
+    ps = (
+        "$ErrorActionPreference='Stop';"
+        "$act = New-ScheduledTaskAction -Execute 'C:\\Windows\\System32\\cmd.exe' "
+        "-Argument " + _ps_sq(f'/c "{cmd}"') + ";"
+        "$trg = New-ScheduledTaskTrigger -AtStartup;"
+        "try { $trg.Delay = 'PT15S' } catch {};"
+        "$prn = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest;"
+        "$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 2);"
+        f"Register-ScheduledTask -TaskName {_ps_sq(REARM_TASK)} -Action $act -Trigger $trg "
+        "-Principal $prn -Settings $set -Force | Out-Null;"
+        f"$t = Get-ScheduledTask -TaskName {_ps_sq(REARM_TASK)} -ErrorAction Stop;"
+        f"if ($t.State -eq 'Disabled') {{ Enable-ScheduledTask -TaskName {_ps_sq(REARM_TASK)} | Out-Null }}"
+    )
+    try:
+        rc, out, err = run_ps_text(ps, timeout=90)
+    except Exception as e:
+        rc, out, err = -1, "", str(e)
+    if rc == 0 and rearm_task_state():
+        return True, "开机自检任务已注册（每次进入 Windows 后自动重新标记下一次启动）"
+    # 回退：schtasks.exe（旧版 Windows 或 ScheduledTasks 模块不可用）
+    try:
+        rc2, out2, err2 = run_hidden(
+            ["schtasks.exe", "/Create", "/TN", REARM_TASK, "/TR", f'cmd.exe /c "{cmd}"',
+             "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/DELAY", "0000:15", "/F"],
+            timeout=90, enc="mbcs")
+    except Exception as e:
+        rc2, out2, err2 = -1, "", str(e)
+    if rc2 == 0 and rearm_task_state():
+        return True, "开机自检任务已注册（schtasks）"
+    detail = re.sub(r"\s+", " ", ((out or "") + " " + (err or "") + " | " + (out2 or "") + " " + (err2 or ""))).strip()
+    return False, detail[:400] or "ScheduledTasks/schtasks 均失败"
+
+
+def unregister_rearm_task():
+    """删除开机自检任务与触发脚本。返回 (ok, detail)。"""
+    existed = bool(rearm_task_state())
+    ok = False
+    ps = (
+        f"$t = Get-ScheduledTask -TaskName {_ps_sq(REARM_TASK)} -ErrorAction SilentlyContinue;"
+        f"if ($t) {{ Unregister-ScheduledTask -TaskName {_ps_sq(REARM_TASK)} -Confirm:$false }};"
+        "Write-Output 'OK'"
+    )
+    try:
+        rc, out, err = run_ps_text(ps, timeout=60)
+        ok = rc == 0
+    except Exception:
+        ok = False
+    if not ok or rearm_task_state():
+        try:
+            rc2, _o, _e = run_hidden(["schtasks.exe", "/Delete", "/TN", REARM_TASK, "/F"], timeout=60, enc="mbcs")
+            if rc2 == 0:
+                ok = True
+        except Exception:
+            pass
+    try:
+        cp = rearm_cmd_path()
+        if cp.is_file():
+            cp.unlink()
+    except Exception:
+        pass
+    gone = not rearm_task_state()
+    if gone and not existed:
+        return True, "未发现开机自检任务（可能已删除）"
+    return gone, ("已删除开机自检任务" if gone else "开机自检任务删除失败（可能被安全软件保护）")
+
+
+def set_bootnext(guid: str):
+    """写入一次性 BootNext（{fwbootmgr} bootsequence）并读回校验。返回 (ok, detail)。"""
+    rc, out = bcd(["/set", "{fwbootmgr}", "bootsequence", guid])
+    if rc != 0:
+        return False, (out or "").strip()[:200] or f"exit {rc}"
+    fw = fw_boot_order()
+    if fw.get("ok") and (fw.get("bootsequence") or "") == str(guid).lower():
+        return True, "bootsequence=" + guid
+    return False, "写入后未在 {fwbootmgr} 读到 bootsequence"
+
+
+def clear_bootnext():
+    """清除一次性 BootNext（容错：不存在时忽略）。"""
+    try:
+        bcd(["/deletevalue", "{fwbootmgr}", "bootsequence"])
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------- stick volume -----
@@ -1662,6 +2501,18 @@ def save_state(st):
 
 # ================================================================ workers ====
 
+class ProbeWorker(QThread):
+    """后台探测启动模式（UEFI / Legacy），避免 bcdedit 卡住界面首帧。"""
+    sig_done = Signal(object)
+
+    def run(self):
+        try:
+            self.sig_done.emit(firmware_probe())
+        except Exception:
+            self.sig_done.emit({"ok": False, "kind": "unknown", "pe_type": None,
+                                "bcd_rc": -1, "bcd_error": ""})
+
+
 class CheckWorker(QThread):
     sig_log = Signal(str)
     sig_ok = Signal(object)
@@ -1703,7 +2554,8 @@ class DeployWorker(QThread):
     sig_done = Signal(object)
     sig_err = Signal(str)
 
-    def __init__(self, dev, tpc_unlock=True, auto_run=5, gpc_unlock=False, family="tu10x", families=None):
+    def __init__(self, dev, tpc_unlock=True, auto_run=5, gpc_unlock=False, family="tu10x", families=None,
+                 prefer_legacy=False):
         super().__init__()
         self.dev = dev
         self.family = family or ""
@@ -1713,6 +2565,9 @@ class DeployWorker(QThread):
         # Turing（RTX 20 / GTX 16）需要 Windows GSP 前置；RTX 30 / 40 无需强制
         self.gsp = self.family in ("tu10x", "tu11x")
         self.auto_run = auto_run
+        # 兼容模式：本机固件不执行一次性 BootNext（不支持，或部署后重启没触发）→ 直接把
+        # NVUEFI-Unlocker 置顶（旧版方式：每次开机先运行解锁器再进入 Windows）。
+        self.prefer_legacy = bool(prefer_legacy)
 
     def log(self, s):
         self.sig_log.emit(s)
@@ -1731,35 +2586,55 @@ class DeployWorker(QThread):
             raise RuntimeError("nv-uefi-unlocker 文件夹不完整：需要 ssdiag-*.exe 与 make-usbroot.ps1（请替换为完整的新版本目录）。")
         if not is_admin():
             raise RuntimeError("需要管理员权限，请右键程序 → 以管理员身份运行。")
-        if not fw_has_bootmgr():
-            raise RuntimeError("当前系统未检测到 UEFI 固件启动管理器（可能是 Legacy/BIOS 启动或 MBR 磁盘）。本工具仅支持 UEFI 启动的 Windows 10/11 x64。")
+        probe = firmware_probe()
+        self.log("固件启动环境：" + firmware_probe_text(probe))
+        if not probe.get("ok"):
+            raise RuntimeError(uefi_requirement_message(probe))
         if not self.dev:
             raise RuntimeError("缺少显卡设备 ID，请先完成“检查核心”。")
 
         # ---- 1. partition
-        self.log("▶ [1/5] 准备 NVUEFI 启动分区（512 MB FAT32）...")
-        rc, out, err = run_ps_text(PS_PARTITION, ["-SizeMB", "512"], timeout=300)
+        self.log("▶ [1/5] 准备 NVUEFI 临时启动分区（512 MB FAT32；空间紧张时自动降到 192 MB）...")
+        try:
+            rc, out, err = run_ps_text(PS_PARTITION, ["-SizeMB", "512"], timeout=600)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(
+                "创建 NVUEFI 临时启动分区超时（10 分钟未结束）：可能磁盘响应慢或被安全软件拦截。\n"
+                "请重启 Windows 后重试；也可手动兜底：Win+X → 磁盘管理 → 对任意有 ≥ 1 GB 空闲的 NTFS 分区右键“压缩卷”输入 512 → "
+                "对“未分配”空间右键“新建简单卷”→ 文件系统选 FAT32、卷标填 NVUEFI → 回到本程序点“重新部署（修复启动项）”，程序会自动复用。")
         kv = parse_kv(out)
         res = kv.get("RESULT", "")
         if res == "REUSE":
-            self.log(f"    已存在 NVUEFI 分区（{kv.get('LETTER')}:，磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），直接复用。")
+            if (kv.get("REFORMATTED") or "").strip() == "1":
+                self.log(f"    发现已有 NVUEFI 分区（{kv.get('LETTER')}:）但文件系统不是 FAT32（可能是上次中断遗留），已重新格式化为 FAT32 并复用。")
+            else:
+                self.log(f"    已存在 NVUEFI 分区（{kv.get('LETTER')}:，磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），直接复用。")
             stick_created = False
         elif res == "CREATED":
-            self.log(f"    已新建分区 {kv.get('LETTER')}:（磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），从 {kv.get('SRC_LETTER')}: 尾部压缩 512 MB。")
+            size_txt = (kv.get("SIZE_MB") or "").strip() or "512"
+            via = (kv.get("METHOD") or "").strip()
+            self.log(f"    已新建分区 {kv.get('LETTER')}:（磁盘{kv.get('DISKN')} 分区{kv.get('PARTN')}），"
+                     f"从 {kv.get('SRC_LETTER')}: 尾部压缩 {size_txt} MB" + ("（diskpart 方式）" if via == "diskpart" else "") + "。")
             stick_created = True
         else:
-            detail = kv.get("DETAIL") or (out + err).strip()[-600:]
-            raise RuntimeError(
-                f"创建 NVUEFI 分区失败（{res or '未知错误'}）：{detail}\n"
-                "分区只需 512 MB（解锁载荷约 70 MB）。工具会依次尝试压缩所有 NTFS 固定分区，但每个盘都未能腾出空间。\n"
-                "请任选其一处理后重试：\n"
-                "· 清理磁盘：清空回收站、删除临时文件；管理员命令行执行 powercfg /h off 释放休眠文件 hiberfil.sys；\n"
-                "· 若磁盘有多个分区，把其它 NTFS 分区腾出 ≥ 1 GB 空闲空间；\n"
-                "· 在“磁盘管理”里对 C: 右键“压缩卷”看最大可压缩量，若为 0 说明碎片/不可移动文件占满了尾部空间。")
-        letter = kv.get("LETTER", "").strip().rstrip(":") + ":"
+            detail = kv.get("DETAIL") or (out + err).strip()[-1200:]
+            raise RuntimeError(partition_failure_message(res, detail))
+        raw_letter = (kv.get("LETTER") or "").strip().replace(":", "").upper()
+        if len(raw_letter) != 1 or not raw_letter.isalpha():
+            raise RuntimeError("创建 NVUEFI 分区后未返回有效盘符（LETTER=" + repr(kv.get("LETTER") or "") + "）。\n"
+                               + partition_failure_message("NOLETTER", "RESULT=" + (res or "?") + " LETTER=" + str(kv.get("LETTER") or "") + "; " + str(kv.get("DETAIL") or "")))
+        letter = raw_letter + ":"
         dst = Path(letter + "\\")
         if not dst.is_dir():
-            raise RuntimeError(f"分区 {letter} 不可访问。")
+            # 刚格式化完的卷盘符可能晚几秒才挂载上
+            for _i in range(12):
+                if dst.is_dir():
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError(
+                    f"分区已创建，但新盘符 {letter} 暂时不可访问（盘符分配延迟 / 被安全软件拦截）。\n"
+                    "请稍等几秒；或打开“磁盘管理”确认该 FAT32 分区已分配盘符，然后点“重新部署（修复启动项）”（程序会自动复用已有 NVUEFI 分区）。")
 
         # ---- 2. build usbroot with make-usbroot.ps1
         self.log("▶ [2/5] 调用 nv-uefi-unlocker/make-usbroot.ps1 生成解锁载荷（从本机驱动提取固件，约 20~60 秒）...")
@@ -1802,11 +2677,14 @@ class DeployWorker(QThread):
         except Exception as e:
             raise RuntimeError(f"make-usbroot.ps1 启动失败：{e}")
         if timed_out:
-            raise RuntimeError("make-usbroot.ps1 运行超时（15 分钟未结束）。最后几行输出：\n" + "\n".join(tail_lines[-8:]))
+            _tl = "\n".join(tail_lines[-8:])
+            raise RuntimeError("make-usbroot.ps1 运行超时（15 分钟未结束）。最后几行输出：\n" + _tl
+                               + "\n排查建议：\n" + usbroot_failure_advice(_tl))
         usbroot = build / "usbroot"
         if not (usbroot / "tx.ini").is_file():
             tail = "\n".join(tail_lines[-15:]) or out_text[-1200:]
-            raise RuntimeError("make-usbroot.ps1 未生成 usbroot 载荷（退出码 %s）。\n%s" % (rc, tail))
+            raise RuntimeError("make-usbroot.ps1 未生成 usbroot 载荷（退出码 %s）。\n%s\n排查建议：\n%s"
+                               % (rc, tail, usbroot_failure_advice(tail)))
         self.log("    usbroot 生成完成：" + ", ".join(sorted(p.name for p in usbroot.iterdir() if p.is_file())[:8]) + " ...")
 
         # ---- 3. tx.ini tweaks: tpc_unlock / gpc_unlock（仅 Turing）+ keep auto-run
@@ -1880,9 +2758,22 @@ class DeployWorker(QThread):
         self.log(f"    键 {sub}: " + ("EnableGpuFirmware=1, " if self.gsp else "EnableGpuFirmware 保持原样, ")
                  + "EnableRuntimePowerManagement=0, HiberbootEnabled=0（原值已备份）")
 
-        # ---- 6. firmware entry
-        self.log("▶ [5/5] 注册固件启动项 NVUEFI-Unlocker 并置顶 ...")
+        # ---- 6. firmware entry: one-shot BootNext (+ rearm task) or compat head mode
+        # v1.3.7：不再默认把 NVUEFI-Unlocker 置顶（旧方式在链载失败时会无限重启）。
+        # 固件项留在 BootOrder 末尾当“惰性项”；每次进入 Windows 由开机自检任务把它标记为
+        # 下一次启动的一次性 BootNext（{fwbootmgr} bootsequence）。固件消费后自动清除，
+        # 即使这次解锁器/链载失败导致复位，下一次也会直接进入 Windows Boot Manager。
+        # 若本机固件不执行 BootNext（写入失败，或上次部署后重启解锁器根本没运行），
+        # 自动改用兼容模式：把启动项置顶（旧版方式），保证重启后确实会运行解锁器。
+        mode_txt = "兼容模式：置顶启动" if self.prefer_legacy else "一次性触发，不置顶"
+        self.log(f"▶ [5/5] 注册固件启动项 NVUEFI-Unlocker（{mode_txt}）...")
         old = fw_delete_named()
+        prev_fw = (load_state() or {}).get("fw_entry_guid") or ""
+        if prev_fw and prev_fw not in old:
+            # 描述被固件改写时按旧 GUID 兜底删除，避免旧置顶项残留
+            rc_old, _o_old = bcd(["/delete", prev_fw, "/f"])
+            if rc_old == 0:
+                old.append(prev_fw)
         if old:
             self.log("    已清理旧启动项：" + ", ".join(old))
         rc, out = bcd(["/copy", "{bootmgr}", "/d", "NVUEFI-Unlocker"])
@@ -1890,15 +2781,78 @@ class DeployWorker(QThread):
         if rc != 0 or not m:
             raise RuntimeError("bcdedit /copy {bootmgr} 失败：" + out.strip()[:300])
         guid = m.group(0)
-        for args2, label in ((["/set", guid, "device", "partition=" + letter], "device"),
-                             (["/set", guid, "path", r"\EFI\BOOT\BOOTX64.EFI"], "path")):
-            rc, out = bcd(args2)
-            if rc != 0:
-                raise RuntimeError(f"bcdedit /set {label} 失败：" + out.strip()[:300])
-        rc, out = bcd(["/set", "{fwbootmgr}", "displayorder", guid, "/addfirst"])
-        if rc != 0:
-            raise RuntimeError("bcdedit displayorder 失败：" + out.strip()[:300])
-        self.log(f"    固件启动项：NVUEFI-Unlocker {guid} → partition={letter} \\EFI\\BOOT\\BOOTX64.EFI（已置顶）")
+        task_ok = False
+        boot_mode = ""
+        boot_reason = ""
+        legacy = self.prefer_legacy
+        try:
+            for args2, label in ((["/set", guid, "device", "partition=" + letter], "device"),
+                                 (["/set", guid, "path", r"\EFI\BOOT\BOOTX64.EFI"], "path")):
+                rc, out = bcd(args2)
+                if rc != 0:
+                    raise RuntimeError(f"bcdedit /set {label} 失败：" + out.strip()[:300])
+            if not legacy:
+                rc, out = bcd(["/set", "{fwbootmgr}", "displayorder", guid, "/addlast"])
+                if rc != 0:
+                    raise RuntimeError("bcdedit displayorder 失败：" + out.strip()[:300])
+                self.log(f"    固件启动项：NVUEFI-Unlocker {guid} → partition={letter} \\EFI\\BOOT\\BOOTX64.EFI（追加到启动顺序末尾，不占默认启动位）")
+                ok_task, task_detail = register_rearm_task(guid)
+                if not ok_task:
+                    raise RuntimeError("注册开机自检任务失败（可能被杀毒/安全软件拦截）：" + task_detail)
+                task_ok = True
+                ok_bn, bn_detail = set_bootnext(guid)
+                if ok_bn:
+                    boot_mode = "oneshot"
+                    self.log("    " + task_detail)
+                    self.log("    一次性 BootNext 已写入：本次重启固件先运行解锁器 → 解锁后自动进入 Windows；"
+                             "以后每次开机由自检任务重新标记，失败也只影响那一次启动（不会再无限重启）。")
+                    try:
+                        fwv = fw_boot_order(guid)
+                    except Exception:
+                        fwv = {}
+                    if fwv.get("ok"):
+                        _vp, _ve = _fw_entry_state(fwv)
+                        if not _ve or _vp < 0:
+                            self.log("    ⚠ 回读校验：固件启动顺序里没有刚注册的 NVUEFI-Unlocker"
+                                     "（固件可能拒绝或改写了启动项）；重启后若未解锁请重新部署。")
+                        bs = fwv.get("bootsequence") or ""
+                        if bs and bs != guid.lower():
+                            self.log("    ⚠ 回读校验：一次性 BootNext 与刚写入的不一致（" + bs + "）；"
+                                     "重启后若未解锁请重新部署。")
+                else:
+                    # 固件不支持 BootNext：改用兼容模式（置顶启动），并移除无用的自检任务
+                    legacy = True
+                    boot_reason = "bootnext-unsupported"
+                    self.log("    ⚠ 固件不支持一次性 BootNext（" + bn_detail + "）；自动改用兼容模式（置顶启动）。")
+            if legacy:
+                if not boot_reason:
+                    boot_reason = "oneshot-missed"
+                    self.log("    ⚠ 上次是一次性触发部署，但重启后解锁器没有运行（loader.log 未更新，"
+                             "自检任务与启动项都正常）—— 本机固件没有执行 BootNext；改用兼容模式：把 NVUEFI-Unlocker 置顶。")
+                try:
+                    unregister_rearm_task()
+                except Exception:
+                    pass
+                task_ok = False
+                clear_bootnext()
+                rc, out = bcd(["/set", "{fwbootmgr}", "displayorder", guid, "/addfirst"])
+                if rc != 0:
+                    raise RuntimeError("bcdedit displayorder 失败：" + out.strip()[:300])
+                boot_mode = "legacy-head"
+                self.log(f"    固件启动项：NVUEFI-Unlocker {guid} → partition={letter} \\EFI\\BOOT\\BOOTX64.EFI（已置顶：每次开机先运行解锁器，再链式进入 Windows）")
+                self.log("    兼容模式说明：与旧版一致，每次开机都会先运行解锁器；若解锁器链载 Windows 失败可能反复重启，"
+                         "可进 BIOS 把 Windows Boot Manager 调回第一位，或进系统后点“还原”。")
+        except Exception:
+            if task_ok:
+                try:
+                    unregister_rearm_task()
+                except Exception:
+                    pass
+            try:
+                bcd(["/delete", guid, "/f"])
+            except Exception:
+                pass
+            raise
 
         # ---- 7. state
         st = {
@@ -1910,6 +2864,9 @@ class DeployWorker(QThread):
                       "src_letter": kv.get("SRC_LETTER", "")},
             "reg": {"subkey": sub, "orig": orig},
             "fw_entry_guid": guid,
+            "boot_mode": boot_mode,
+            "boot_mode_reason": boot_reason,
+            "rearm_task": REARM_TASK if boot_mode == "oneshot" else "",
             "auto_run": self.auto_run,
             "family": self.family,
             "tpc_unlock": self.tpc_unlock,
@@ -1944,9 +2901,27 @@ class RevertWorker(QThread):
         st = load_state() or {}
         summary = []
 
+        # 0) one-shot boot trigger: rearm task + pending BootNext
+        self.log("▶ 移除开机触发任务与一次性启动标记 ...")
+        try:
+            _ok_task, task_msg = unregister_rearm_task()
+            self.log("    " + task_msg)
+        except Exception as e:
+            self.log("    开机触发任务清理跳过：" + str(e))
+        try:
+            clear_bootnext()
+        except Exception:
+            pass
+        summary.append("开机触发任务已清理")
+
         # 1) firmware entries
         self.log("▶ [1/4] 移除固件启动项 NVUEFI-Unlocker ...")
         deleted = fw_delete_named()
+        old_guid = st.get("fw_entry_guid") or ""
+        if old_guid and old_guid not in deleted:
+            rc_del, _o_del = bcd(["/delete", old_guid, "/f"])
+            if rc_del == 0:
+                deleted.append(old_guid)
         if deleted:
             self.log("    已删除：" + ", ".join(deleted))
             summary.append("固件启动项已删除")
@@ -2116,6 +3091,9 @@ QPushButton#danger:hover { background: #2a1315; }
 QPushButton#danger:disabled { color: #5d4a4a; border-color: #3a2222; }
 QPushButton#mini { background: transparent; color: #93c5fd; border: 1px solid #2a3b59; border-radius: 6px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
 QPushButton#mini:hover { background: #1c2c47; }
+QPushButton#donate { background: transparent; color: #64748b; border: none; padding: 1px 3px; font-size: 11px; font-weight: 600; }
+QPushButton#donate:hover { color: #f59e0b; }
+QLabel#bootmode { border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
 QPlainTextEdit#log { background: #070d18; color: #9fb3cc; border: 1px solid #1b2a42; border-radius: 10px; font-family: Consolas, "Courier New", monospace; font-size: 12px; padding: 5px; }
 QProgressBar#busy { background: #101c31; border: none; border-radius: 2px; }
 QProgressBar#busy::chunk { background: #3b82f6; border-radius: 2px; }
@@ -2215,11 +3193,14 @@ class MainWindow(QMainWindow):
         self._diag_compact = False
         self._busy_t0 = 0.0
         self.log_expanded = False
+        self.boot_probe = {}
+        self._probe_thr = None
         self._tick = QTimer(self)
         self._tick.setInterval(1000)
         self._tick.timeout.connect(self._on_tick)
         self._build_ui()
         self._refresh_static()
+        QTimer.singleShot(80, self.refresh_boot_mode)
         QTimer.singleShot(250, self.do_check)
 
     # ---------- ui construction
@@ -2289,6 +3270,10 @@ class MainWindow(QMainWindow):
         left.addWidget(self.lbl_sub)
         h.addLayout(left)
         h.addStretch(1)
+        self.lbl_boot = QLabel("启动模式：检测中…", objectName="bootmode")
+        self.lbl_boot.setStyleSheet("background:#16233a; color:#94a3b8; border:1px solid #26364f; border-radius:10px; padding:3px 10px; font-size:11px; font-weight:600;")
+        self.lbl_boot.setToolTip("正在检测本机启动模式（UEFI / 传统 Legacy）…")
+        h.addWidget(self.lbl_boot, 0, Qt.AlignVCenter)
         self.lbl_elapsed = QLabel("", objectName="subtitle")
         h.addWidget(self.lbl_elapsed, 0, Qt.AlignVCenter)
         self.pill = QLabel(PILL_TEXT["idle"], objectName="pill")
@@ -2478,10 +3463,18 @@ class MainWindow(QMainWindow):
         self.lbl_foot.setWordWrap(True)
         self.lbl_foot.setTextInteractionFlags(Qt.TextSelectableByMouse)
         ft.addWidget(self.lbl_foot)
+        frow = QHBoxLayout()
+        frow.setSpacing(10)
         self.lbl_foot2 = QLabel("开核会修改驱动注册表、磁盘分区与固件启动项，请先阅读说明", objectName="subtitle")
         self.lbl_foot2.setWordWrap(True)
-        self.lbl_foot2.setAlignment(Qt.AlignRight)
-        ft.addWidget(self.lbl_foot2)
+        frow.addWidget(self.lbl_foot2, 1)
+        self.btn_donate = QPushButton("♡ 打赏作者")
+        self.btn_donate.setObjectName("donate")
+        self.btn_donate.setCursor(Qt.PointingHandCursor)
+        self.btn_donate.setToolTip("如果这个工具帮到了你，可以请作者喝杯咖啡（微信扫码，完全自愿）")
+        self.btn_donate.clicked.connect(self.open_donate)
+        frow.addWidget(self.btn_donate, 0, Qt.AlignRight | Qt.AlignVCenter)
+        ft.addLayout(frow)
         outer.addLayout(ft)
         outer.addStretch(1)
 
@@ -2617,8 +3610,8 @@ class MainWindow(QMainWindow):
             self.grid.setVerticalSpacing(1)
             self._set_dense(True, ultra=True)
         else:
-            self.grid.setVerticalSpacing(2 if nrows > 9 else (4 if nrows > 6 else 5))
-            self._set_dense(nrows > 9 or (dc and nrows >= 7))
+            self.grid.setVerticalSpacing(2 if nrows > 9 else (4 if (nrows > 6 or (dc and nrows >= 6)) else 5))
+            self._set_dense(nrows > 9 or (dc and nrows >= 6))
         for c in range(nmax):
             h = QLabel(f"TPC{c}")
             h.setAlignment(Qt.AlignCenter)
@@ -2751,6 +3744,10 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         ap(f" 组件：{pkg_info()}")
+        try:
+            ap(" 固件启动：" + firmware_probe_text(firmware_probe()))
+        except Exception:
+            pass
         ap(f" 部署状态：{self._state_text()}")
         ap("=" * 68)
         ap("")
@@ -2831,14 +3828,68 @@ class MainWindow(QMainWindow):
         di = self.deploy_info or {}
         m = di.get("mode", "none")
         if m == "tool":
-            return (f"已部署（本工具）：{str(di.get('deployed_at', '')).replace('T', ' ')} · 启动项 {di.get('guid', '')}"
-                    f" · 分区 {(di.get('letter') or '?')}")
+            s = (f"已部署（本工具）：{str(di.get('deployed_at', '')).replace('T', ' ')} · 启动项 {di.get('guid', '')}"
+                 f" · 分区 {(di.get('letter') or '?')}")
+            fw = ((getattr(self, "boot_diag", None) or {}).get("fw") or {})
+            if fw.get("ok"):
+                pos, exists = _fw_entry_state(fw)
+                if not exists:
+                    s += " · ⚠ 固件中已无此启动项（请重新部署）"
+                elif pos < 0:
+                    s += " · ⚠ 启动项已掉出启动顺序（请重新部署）"
+            if di.get("legacy_boot"):
+                if di.get("compat_boot"):
+                    why = "一次性 BootNext 未生效" if di.get("boot_mode_reason") == "oneshot-missed" else "固件不支持 BootNext"
+                    s += f" · 兼容模式（{why}，置顶启动）"
+                else:
+                    s += " · ⚠ 旧版置顶方式，建议重新部署（防启动循环）"
+            return s
         if m == "manual":
             lt = f" · 分区 {di.get('letter')}" if di.get("letter") else ""
             return f"已部署（手工或其它方式）：启动项 {di.get('guid', '')}{lt}"
         if m == "partition":
             return f"检测到 NVUEFI 分区 {di.get('letter')}，但未找到开机启动项"
         return "尚未部署开核（开机不会自动开核）"
+
+    def refresh_boot_mode(self):
+        """后台探测本机启动模式（UEFI / Legacy），完成后更新头部徽章。"""
+        try:
+            th = self._probe_thr
+            if th is not None and th.isRunning():
+                return
+        except Exception:
+            pass
+        self._probe_thr = ProbeWorker()
+        self._probe_thr.sig_done.connect(self._on_boot_probe)
+        self._probe_thr.start()
+
+    def closeEvent(self, ev):
+        try:
+            th = getattr(self, "_probe_thr", None)
+            if th is not None and th.isRunning():
+                th.wait(1500)
+        except Exception:
+            pass
+        super().closeEvent(ev)
+
+    def _on_boot_probe(self, probe):
+        self.boot_probe = probe or {}
+        text, qss = boot_mode_badge(self.boot_probe)
+        try:
+            self.lbl_boot.setText(text)
+            self.lbl_boot.setStyleSheet(qss)
+            self.lbl_boot.setToolTip(boot_mode_tip(self.boot_probe))
+            self.logline("本机启动模式：" + firmware_probe_text(self.boot_probe))
+        except Exception:
+            pass
+        QTimer.singleShot(0, self._fit_window_height)
+
+    def open_donate(self):
+        try:
+            dlg = DonateDialog(self)
+            dlg.exec()
+        except Exception as e:
+            QMessageBox.information(self, "打赏作者", "收款码打开失败：" + str(e))
 
     def _pill(self, kind, text=None):
         self.pill.setText(text or PILL_TEXT.get(kind, kind))
@@ -2849,6 +3900,7 @@ class MainWindow(QMainWindow):
         if self.busy:
             return
         self.d = None
+        self.boot_diag = {}
         self.kind = "idle"
         self._set_busy(True, "开始检查核心情况 ...", kind="check")
         self._pill("idle", "● 检查中…")
@@ -2994,6 +4046,7 @@ class MainWindow(QMainWindow):
             self.boot_diag = {}
         kind, title, detail, ckey = classify(d)
         hint = ""
+        compat_boot = bool(self.deploy_info.get("compat_boot"))
         if kind == "done" and self.deploy_info.get("mode") == "none":
             detail += ("\n未检测到本机开机自动部署（当前解锁可能来自一次性启动或手工部署）；"
                        "可点“重新部署（修复启动项）”写入每次开机自动开核。")
@@ -3002,8 +4055,17 @@ class MainWindow(QMainWindow):
                 hint = boot_diag_hint(self.boot_diag, unlocked=bool(d.get("unlocked")))
             except Exception:
                 hint = ""
+            if not hint and kind == "can" and d.get("unlocked"):
+                # 已解锁（VERDICT=UNLOCKED）但仍显示“可以开核”：Turing 的 TPC 回收没点亮
+                try:
+                    hint = partial_unlock_hint(self.boot_diag, d)
+                except Exception:
+                    hint = ""
             detail += hint
-        self._diag_compact = bool(hint)  # 有诊断提示时收紧排版，保证 1080p 仍无滚动条
+        if self.deploy_info.get("legacy_boot") and not compat_boot and kind in ("done", "can"):
+            detail += ("\n⚠ 检测到旧版开机方式（NVUEFI-Unlocker 置顶）：链载失败时可能反复重启，启动项事后还可能被固件清理；"
+                       "请点“重新部署（修复启动项）”升级为一次性触发（不改当前解锁状态）。")
+        self._diag_compact = bool(hint) or (bool(self.deploy_info.get("legacy_boot")) and not compat_boot)  # 有诊断提示时收紧排版，保证 1080p 仍无滚动条
         self.kind = kind
         if "perf" not in d:
             d["perf"] = perf_position(d)
@@ -3094,9 +4156,31 @@ class MainWindow(QMainWindow):
         fam = FAMILIES.get(d.get("family") or "") or {}
         turing = bool(fam.get("tpc_unlock"))
         reclaim = ((d.get("off") or 0) + (d.get("gpc_off") or 0)) if turing else 0
+        # 兼容模式判定：上次一次性 BootNext 部署后重启没触发解锁器，或状态记录已标记改用兼容模式
+        di = self.deploy_info or {}
+        st = di.get("state") or {}
+        fb = ""
+        try:
+            fb = oneshot_fallback_reason(getattr(self, "boot_diag", None), unlocked=bool(d.get("unlocked")))
+        except Exception:
+            fb = ""
+        prefer_legacy = bool(fb == "bootnext" or st.get("boot_mode_reason") == "oneshot-missed")
+        if prefer_legacy:
+            why = ("上次一次性触发（BootNext）重启后没有执行解锁器" if fb == "bootnext"
+                   else "本机固件没有执行一次性触发（BootNext）")
+            compat_line = (f"⚠ {why}：本次改用兼容模式 —— 把 NVUEFI-Unlocker 放到启动顺序第 1 位"
+                           "（每次开机先运行解锁器，5 秒倒计时后自动进入 Windows），重启即可真正生效。\n")
+        else:
+            compat_line = ""
         if redeploy:
-            info = ("将重新生成全家族解锁载荷（GTX 16 / RTX 20 / 30 / 40 通用）、刷新 NVUEFI 分区文件，并修复/置顶 NVUEFI-Unlocker 固件启动项。\n"
-                    "不改变当前已解锁的运行状态；需要重启后新部署才生效。\n\n确认重新部署吗？")
+            if prefer_legacy:
+                info = ("将重新生成全家族解锁载荷（GTX 16 / RTX 20 / 30 / 40 通用）、刷新 NVUEFI 分区文件；"
+                        + compat_line +
+                        "不改变当前已解锁的运行状态；需要重启后新部署才生效。\n\n确认重新部署吗？")
+            else:
+                info = ("将重新生成全家族解锁载荷（GTX 16 / RTX 20 / 30 / 40 通用）、刷新 NVUEFI 分区文件，并把 NVUEFI-Unlocker 启动项升级为一次性触发"
+                        "（BootNext + 开机自检任务；不再置顶，某次链载失败也不会反复重启）。\n"
+                        "不改变当前已解锁的运行状态；需要重启后新部署才生效。\n\n确认重新部署吗？")
         else:
             extra = ""
             if turing and reclaim > 0:
@@ -3110,10 +4194,15 @@ class MainWindow(QMainWindow):
                 if cuts > 0:
                     extra += (f"\n说明：{fam.get('series')} 系默认固件路线只解锁 SS / Quadro 特性，"
                               f"不回收 TPC 核心（矩阵中 {cuts} 处关闭/重构位保持原样）")
+            if prefer_legacy:
+                step3 = ("③ 添加固件启动项 NVUEFI-Unlocker（⚠ 改用兼容模式：把 NVUEFI-Unlocker 放到启动顺序第 1 位，"
+                         "每次开机先运行解锁器（5 秒倒计时）再自动进入 Windows；不再用一次性 BootNext）\n")
+            else:
+                step3 = ("③ 添加固件启动项 NVUEFI-Unlocker（一次性触发 + 开机自检任务；每次开机 5 秒倒计时自动解锁后自动进入 Windows，"
+                         "某次失败只影响一次启动、不会反复重启；若之前是旧版置顶部署，会一并清理旧启动项并升级）\n")
             info = ("将执行以下更改：\n"
                     "① 压缩一个空闲磁盘分区 512 MB，新建 FAT32 分区 NVUEFI，写入全家族解锁器\n"
-                    + regline +
-                    "③ 添加固件启动项 NVUEFI-Unlocker 并置顶（以后每次开机 5 秒倒计时自动解锁）\n"
+                    + regline + step3
                     + extra +
                     "\n\n开核需要重启一次；属于非官方硬件寄存器修改，风险自负。\n确认开始吗？")
         box.setInformativeText(info)
@@ -3160,7 +4249,8 @@ class MainWindow(QMainWindow):
         tpc = bool(fam.get("tpc_unlock"))
         gpc = bool(tpc and fam.get("gpc_unlock") and (d.get("gpc_off") or 0) > 0)
         self.worker = DeployWorker(d.get("dev") or "", tpc_unlock=tpc, gpc_unlock=gpc,
-                                   family=fam_tok, families=d.get("families") or None, auto_run=5)
+                                   family=fam_tok, families=d.get("families") or None, auto_run=5,
+                                   prefer_legacy=prefer_legacy)
         self.worker.sig_log.connect(self.logline)
         self.worker.sig_done.connect(self.on_deploy_done)
         self.worker.sig_err.connect(self.on_deploy_err)
@@ -3174,6 +4264,8 @@ class MainWindow(QMainWindow):
         self._pill("can", "● 部署完成，等待重启")
         self.concl_title.setText("✔ 开核已部署完成 —— 请重启电脑")
         self.concl_title.setStyleSheet("color:#86efac;")
+        st = st or {}
+        compat = (st.get("boot_mode") == "legacy-head")
         fam = FAMILIES.get((self.d or {}).get("family") or "") or {}
         if fam:
             expect = (f"解锁后的核心状态应以重新检查结果为准（{fam.get('series')} 系默认固件路线只解锁 SS / Quadro 特性，核心数保持不变）。"
@@ -3184,12 +4276,21 @@ class MainWindow(QMainWindow):
         if ((self.d or {}).get("secure_boot") or "").strip().upper() in ("ON", "TRUE", "1", "ENABLED"):
             expect = ("⚠ 检测到安全启动（Secure Boot）仍处于开启状态：请先重启进入 BIOS 关闭 Secure Boot 后再重启，"
                       "否则固件会拒绝加载解锁器，无法自动解锁。\n" + expect)
+        if compat:
+            why = "上次一次性触发没有执行" if st.get("boot_mode_reason") == "oneshot-missed" else "本机固件不支持一次性 BootNext"
+            mode_txt = ("开机方式：兼容模式（置顶启动：" + why + "）—— NVUEFI-Unlocker 已放到启动顺序第 1 位："
+                        "每次开机先运行解锁器（5 秒倒计时）再自动进入 Windows。\n"
+                        "⚠ 兼容模式与旧版一致：若某次解锁器链载 Windows 失败，可能反复重启；遇到时长按电源键关机，"
+                        "进 BIOS 把 Windows Boot Manager 调回第一位，或进系统后点本软件的“还原”。\n")
+        else:
+            mode_txt = ("开机方式：一次性触发 —— 每次进入 Windows 后由开机自检任务重新标记下一次启动；即使某次解锁器没能完成，"
+                        "下一次也会直接进入 Windows，不会再陷入反复重启。\n")
         self.concl_body.setText(
             "所有文件与启动项已写入。现在需要【重启】（不要用关机再开机，也别按睡眠）。\n"
             "重启时屏幕会短暂显示解锁器的版本画面并倒计时 5 秒（按任意键可中止），随后自动进入 Windows。\n"
-            + expect +
+            + mode_txt + expect +
             "\n重启后如仍显示未开核，请再点一次“重新检查”：程序会读取 NVUEFI 分区里的 loader.log 与固件启动顺序，"
-            "判断是启动项没生效、解锁器没处理本卡，还是进系统后被清除。")
+            "判断是触发没生效、解锁器没处理本卡，还是进系统后被清除。")
         self.concl_body.setStyleSheet("color:#cbd5e1;")
         self.ccard.setStyleSheet("QFrame#card { background:#0f2b1c; border:1px solid #22c55e; border-radius:12px; }")
         self._refresh_static()
@@ -3200,7 +4301,11 @@ class MainWindow(QMainWindow):
         sb_note = ("\n\n⚠ 注意：检测到安全启动仍开启——请先重启进入 BIOS 关闭 Secure Boot，再让解锁器运行，"
                    "否则固件会拒绝加载未签名的解锁器。"
                    if ((self.d or {}).get("secure_boot") or "").strip().upper() in ("ON", "TRUE", "1", "ENABLED") else "")
-        box.setInformativeText("现在立即重启吗？\n\n重启时请勿按键（让 5 秒倒计时自动开始）；如果卡在版本画面，长按电源键关机，再开机按 F8 选择 Windows Boot Manager 即可正常进入，并可用本软件的“还原”功能回退。" + sb_note)
+        if compat:
+            tip = "重启时请勿按键（让 5 秒倒计时自动开始）。若这次卡在版本画面或没能进入 Windows，长按电源键关机；如反复如此，进 BIOS 把 Windows Boot Manager 调回第一位，或进系统后用本软件的“还原”回退。"
+        else:
+            tip = "重启时请勿按键（让 5 秒倒计时自动开始）。若这次卡在版本画面或没能进入 Windows，长按电源键关机再开机即可：一次性触发已被消耗，下次会直接进入 Windows（不会反复重启）；也可进系统后用本软件的“还原”回退。"
+        box.setInformativeText("现在立即重启吗？\n\n" + tip + sb_note)
         btn_now = box.addButton("立即重启", QMessageBox.AcceptRole)
         btn_later = box.addButton("稍后手动重启", QMessageBox.RejectRole)
         box.setDefaultButton(btn_later)
@@ -3252,7 +4357,7 @@ class MainWindow(QMainWindow):
         stk = st.get("stick") or {}
         can_rm_part = (stk.get("disk") is not None and stk.get("partition") is not None)
         if mode == "tool":
-            info = "将删除 NVUEFI-Unlocker 固件启动项、恢复显卡驱动注册表、清空解锁器文件。\n还原后需重启才生效。"
+            info = "将删除 NVUEFI-Unlocker 固件启动项、移除开机自检任务与一次性启动标记、恢复显卡驱动注册表、清空解锁器文件。\n还原后需重启才生效。"
             if can_rm_part:
                 info += f"\n\n是否同时删除 NVUEFI 分区（磁盘{stk.get('disk')} 分区{stk.get('partition')}）并把空间还给原分区？"
         elif mode == "manual":
@@ -3325,6 +4430,73 @@ class MainWindow(QMainWindow):
         self.logline("✖ 还原失败：" + msg)
         QMessageBox.critical(self, "还原失败", msg[:1500])
         QTimer.singleShot(0, self._fit_window_height)
+
+
+class DonateDialog(QDialog):
+    """打赏作者：简洁的小弹窗，显示微信收款码（金额随意、完全自愿）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("打赏作者")
+        self.setModal(True)
+        self.setObjectName("donate")
+        self.setFixedWidth(340)
+        try:
+            ic = load_icon()
+            if not ic.isNull():
+                self.setWindowIcon(ic)
+        except Exception:
+            pass
+        self.setStyleSheet(
+            "QDialog#donate { background:#0d1829; }"
+            "QLabel#dtitle { color:#f8fafc; font-size:16px; font-weight:700; }"
+            "QLabel#dsub { color:#cbd5e1; font-size:12px; }"
+            "QLabel#dcap { color:#e2e8f0; font-size:13px; font-weight:600; }"
+            "QLabel#dnote { color:#7f92ad; font-size:11px; }"
+            "QFrame#qrwrap { background:#ffffff; border:1px solid #2a3b59; border-radius:12px; }"
+            # 全局 QPushButton#ghost 带 11px 上下 padding（高 41px）；本弹窗按钮只有 34px，
+            # 不覆盖 padding 会把“关闭”两字上下裁掉（高 DPI 下更明显）。
+            "QPushButton#ghost { padding: 0px 16px; font-size: 13px; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 18)
+        lay.setSpacing(9)
+        t = QLabel("感谢支持", objectName="dtitle")
+        t.setAlignment(Qt.AlignCenter)
+        lay.addWidget(t)
+        sub = QLabel("如果这个工具帮到了你，欢迎扫码请作者喝杯咖啡", objectName="dsub")
+        sub.setWordWrap(True)
+        sub.setAlignment(Qt.AlignCenter)
+        lay.addWidget(sub)
+        wrap = QFrame(objectName="qrwrap")
+        wl = QVBoxLayout(wrap)
+        wl.setContentsMargins(10, 10, 10, 10)
+        wl.setSpacing(0)
+        ql = QLabel()
+        ql.setAlignment(Qt.AlignCenter)
+        ql.setFixedSize(224, 224)
+        self.qr = load_donate_qr()
+        self.has_qr = not self.qr.isNull()
+        if self.has_qr:
+            ql.setPixmap(self.qr.scaled(220, 220, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            ql.setText("收款码图片缺失")
+            ql.setStyleSheet("color:#334155; font-size:12px;")
+        wl.addWidget(ql, 0, Qt.AlignCenter)
+        lay.addWidget(wrap, 0, Qt.AlignHCenter)
+        cap = QLabel("微信扫码 · 金额随意", objectName="dcap")
+        cap.setAlignment(Qt.AlignCenter)
+        lay.addWidget(cap)
+        note = QLabel("打赏完全自愿，不影响任何功能", objectName="dnote")
+        note.setAlignment(Qt.AlignCenter)
+        lay.addWidget(note)
+        btn = QPushButton("关闭")
+        btn.setObjectName("ghost")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFixedHeight(34)
+        btn.setMinimumWidth(96)
+        btn.clicked.connect(self.accept)
+        lay.addWidget(btn)
 
 
 def main():

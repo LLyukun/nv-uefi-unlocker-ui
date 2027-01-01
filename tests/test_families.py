@@ -32,7 +32,7 @@ qtc = sys.modules["PySide6.QtCore"]
 for n in ["Qt", "QThread", "Signal", "QTimer", "QSize"]:
     setattr(qtc, n, type(n, (), {"__init__": lambda self, *a, **k: None}))
 qtg = sys.modules["PySide6.QtGui"]
-for n in ["QFont", "QIcon", "QTextCursor"]:
+for n in ["QFont", "QIcon", "QTextCursor", "QPixmap"]:
     setattr(qtg, n, type(n, (), {"__init__": lambda self, *a, **k: None}))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
