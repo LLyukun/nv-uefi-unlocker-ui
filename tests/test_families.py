@@ -29,7 +29,7 @@ for n in ["QApplication", "QMainWindow", "QWidget", "QVBoxLayout", "QHBoxLayout"
           "QDialogButtonBox", "QProgressBar", "QFileDialog"]:
     setattr(qtw, n, type(n, (), {"__init__": lambda self, *a, **k: None}))
 qtc = sys.modules["PySide6.QtCore"]
-for n in ["Qt", "QThread", "Signal", "QTimer", "QSize"]:
+for n in ["Qt", "QThread", "Signal", "QTimer", "QSize", "QObject"]:
     setattr(qtc, n, type(n, (), {"__init__": lambda self, *a, **k: None}))
 qtg = sys.modules["PySide6.QtGui"]
 for n in ["QFont", "QIcon", "QTextCursor", "QPixmap"]:

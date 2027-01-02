@@ -2,7 +2,7 @@
 
 > **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.3.10-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.4.0-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -34,6 +34,7 @@
 - **一键还原 / 回退**：删除固件启动项与开机自检任务、恢复显卡驱动注册表、清理解锁器文件，可同时删除 `NVUEFI` 分区并把空间还给原分区。
 - **性能定位横幅**：按当前激活的 SM / CUDA 数在同架构参考卡中线性换算（Turing 每 SM 64 CUDA，Ampere / Ada 每 SM 128 CUDA），显示「目前显卡性能约等于 **RTX 3070 · 100% 状态**」，并给满血度、出厂收益对比与开核后的预计定位。
 - **可视化与可追溯**：核心矩阵、解锁判定、驱动模式（GSP / Legacy / 驱动默认）、金丝雀状态、ReBAR、RTD3、流水线校验、GPU 实时状态一目了然；支持**复制报告**、**导出完整诊断报告**（含原始 ssdiag 输出）与**一键导出诊断包**（zip：报告 + 原始 `bcdedit` 输出 + 部署记录 + 磁盘卷 + `loader.log`）。
+- **软件内更新（v1.4.0）**：启动后自动静默检查新版本，右下角「检查更新」一键下载（Gitee 优先、GitHub 备用）→ 校验 SHA-256 → 解压覆盖 → 自动重启到新版本，不再需要手动下载 zip。最新 Release 说明写明 `最低支持版本` / `弃用版本` 时，旧版启动后会变红 `⛔ 已停用` 并强制更新（不能关闭继续用旧版）。
 - **界面友好**：PySide6 深色主题、自适应窗口、无滚动条（最大 12 行 GPC 矩阵也自动压缩行高适配 1080p）、应用图标、日志可折叠；只用替换目录里的 `nv-uefi-unlocker` 文件夹即可跟进上游更新。
 
 ## 🧩 各系列能解锁什么
@@ -60,6 +61,7 @@
 | 一键还原 | 删除启动项与开机自检任务、清除一次性 `BootNext`、恢复注册表（按 `state.json` 备份的原值）、清理文件；可选删除分区并回收空间 |
 | 启动模式 | 窗口右上角小徽章直接显示本机启动模式：`UEFI` / `Legacy（传统）` / `UEFI（启动顺序不可读）` / `UEFI（固件读取失败）` / `未知`；悬停看探测详情与处理建议，运行日志与诊断报告同步记录 |
 | 诊断报告 | 复制到剪贴板 / 导出到桌面 `NvUnlockTool_report_*.txt`（含原始输出，UTF-8 BOM）；「导出诊断包」生成 `NvUnlockTool_diag_*.zip`（报告、原始 `bcdedit` 输出、`state.json`、计划任务、主板/BIOS、磁盘卷、NVUEFI 文件清单与 `loader.log`） |
+| 软件内更新 | 右下角「检查更新」按钮（启动后自动静默检查一次，发现新版本时变蓝显示 `↑ 发现新版 v1.x.y`）；弹窗看更新说明 → 一键下载（Gitee 优先、GitHub 备用）→ 校验 SHA-256 → 解压 → 自动退出并由后台脚本覆盖程序目录、重启新版本；可取消下载；`NVTOOL_NO_UPDATE_CHECK=1` 可关闭自动检查 |
 | 打赏作者 | 窗口右下角醒目的金色圆角按钮 `♥ 打赏作者`（悬停提亮），点开是作者微信收款码小弹窗（金额随意、完全自愿，不影响任何功能） |
 | 状态留存 | `C:\ProgramData\NvUnlockTool\state.json` 保存原注册表值与分区信息，重复部署不丢原值 |
 
@@ -85,7 +87,7 @@
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.3.10-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。
+2. 下载 `NvUnlockTool-v1.4.0-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。从 **v1.4.0** 起支持**软件内更新**：以后作者发布新版本，直接在软件右下角点「检查更新」更新即可（v1.3.10 及更早版本没有此功能，需手动下载一次 v1.4.0）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -97,7 +99,7 @@
    ```
 4. 双击 `NvUnlockTool.exe`，UAC 选「是」。程序无数字签名，若出现 SmartScreen 提示，选择「更多信息 → 仍要运行」。
 
-> 可更新性：以后上游 `nv-uefi-unlocker` 发布新版本时，只需把它解压覆盖到 `NvUnlockTool\nv-uefi-unlocker\`，无需等待本 UI 重新打包（除非 UI 本身更新）。
+> 可更新性：程序本体的新版本从 v1.4.0 起支持**软件内更新**（右下角「检查更新」，启动后自动静默检查一次）；上游 `nv-uefi-unlocker` 有更新时，也可把它解压覆盖到 `NvUnlockTool\nv-uefi-unlocker\`，无需等待本 UI 重新打包（除非 UI 本身更新）。
 
 ## 🚀 使用步骤
 
@@ -204,7 +206,7 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 <summary><b>9. 部署记录存在哪？会收集我的数据吗？</b></summary>
 
 - 所有数据都在本机：`C:\ProgramData\NvUnlockTool\state.json`（原注册表值、分区信息、家族参数）。
-- 本工具**不联网、不上传任何数据**；只有你主动点击「复制报告」「导出报告」或「导出诊断包」时才会在本地生成文本 / zip（诊断包含显卡与主板型号、Windows 版本、磁盘卷与启动配置输出，不含密码，仅在你发给作者时才离开本机）。
+- 本工具**不上传任何数据**。仅两处会联网：①「检查更新 / 软件内更新」访问 Gitee / GitHub 的公开 Release 接口（启动后自动静默检查一次，可用环境变量 `NVTOOL_NO_UPDATE_CHECK=1` 关闭）并下载更新包，不发送本机任何信息；② 旧版或 `inputs` 被删时 `make-usbroot` 需联网下载 NVIDIA 内核模块源码包（Release 包已随附离线输入，正常部署全程不联网）。只有你主动点击「复制报告」「导出报告」或「导出诊断包」时才会在本地生成文本 / zip（诊断包含显卡与主板型号、Windows 版本、磁盘卷与启动配置输出，不含密码，仅在你发给作者时才离开本机）。
 </details>
 
 <details>
@@ -304,6 +306,21 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 点运行日志右上角的「导出诊断包」，选择保存位置（默认桌面 `NvUnlockTool_diag_日期_时间.zip`），把整个 zip 原样发给作者即可。包内：`00_README.txt`、`01_report.txt`（完整诊断报告）、`02_bcdedit_fwbootmgr.txt`（固件启动顺序 + BootNext 原始输出）、`03_bcdedit_firmware.txt`、`04_bcdedit_bootmgr.txt`、`05_state.json`、`06_rearm_bootnext.cmd`、`07_schtasks.txt`、`08_hardware.txt`（主板 / BIOS / 系统 / PEFirmwareType）、`09_disks.txt`、`10_nvuefi_listing.txt`、`11_loader.log`。单项采集失败不影响整包（失败原因写在对应文件里）；包内不含密码。
 </details>
 
+<details>
+<summary><b>18. 软件内更新怎么用？（v1.4.0 起）</b></summary>
+
+点右下角「检查更新」（启动后也会自动静默检查一次，发现新版会变成蓝色 `↑ 发现新版 v1.x.y`）→ 弹窗看版本与更新说明 → 点「立即更新」：下载更新包（约 64 MB，Gitee 优先、失败自动切 GitHub 备用源）→ 校验 SHA-256（不符拒装）→ 解压到临时目录 → 程序自动退出，后台脚本等进程退出后 `robocopy` 覆盖程序目录并重新启动新版本（约 10 秒）。更新只覆盖 `NvUnlockTool.exe`、`使用说明.txt`、`nv-uefi-unlocker\`，不删除程序目录里其它文件，也不动开核部署、`state.json` 与报告；过程记录在 `C:\ProgramData\NvUnlockTool\update.log`。正在检查核心 / 开核 / 还原时不能开始更新；下载中可取消。想关闭启动自动检查：设环境变量 `NVTOOL_NO_UPDATE_CHECK=1`。**v1.3.10 及更早版本没有此功能，需手动下载一次 v1.4.0**，之后作者发布新版本即可在软件内直接更新。
+
+发布约定（作者）：Release 附件名须为 `NvUnlockTool-v{版本}-win64.zip`（zip 顶层目录 `NvUnlockTool\`），且 Release 说明正文必须包含 `SHA-256：<64 位十六进制>`——软件内更新靠它校验并展示（GitHub 附件自带的 `digest` 仅作补充）。
+
+**强制停用旧版本（可选，改 Release 说明即生效，无需发新版）**：在最新 Release 说明里写下面任一行，旧客户端启动后会自动进入强制更新模式（红色 `⛔ 已停用` 徽章 + 不可关闭的更新窗口，只能「立即更新」或「退出程序」，必须更新后才能继续使用）：
+
+- `最低支持版本：1.5.0`（或 `MIN_VERSION: 1.5.0`）——低于它的版本全部停用；
+- `弃用版本：1.4.0, 1.4.1`（或 `DEPRECATED: ...`）——点名停用某些具体版本。
+
+规则只对“存在更新版本可装”的客户端生效（没有新版本可装时不会把最新版自己锁死）；最低支持版本若写得高于最新版本号，按最新版本封顶。⚠ 该机制只对 **v1.4.0 及以后**（内置了更新检查的版本）有效：v1.3.10 及更早版本完全不联网，无论服务端怎么写都不会收到通知，只能靠删除/替换旧 Release 附件与 README 引导用户手动换新版。
+</details>
+
 ## 🛠 从源码运行与构建
 
 ### 环境
@@ -359,7 +376,7 @@ python tests\test_diag_bundle.py # 排查增强：置顶回读校验 / 固件顺
 ```
 
 > `--add-data` 请用**绝对路径**，相对路径在不同 PyInstaller 版本下可能解析失败。  
-> 打包产物 `dist\NvUnlockTool.exe` 单文件运行；发布时把它放到 `NvUnlockTool\` 目录，旁边放 `icon.png`、`使用说明.txt` 与 `nv-uefi-unlocker\`，压缩成 zip 即可作为 Release 附件。
+> 打包产物 `dist\NvUnlockTool.exe` 单文件运行；发布时把它放到 `NvUnlockTool\` 目录，旁边放 `icon.png`、`使用说明.txt` 与 `nv-uefi-unlocker\`，压缩成 zip 即可作为 Release 附件（附件名 `NvUnlockTool-v{版本}-win64.zip`，zip 顶层为 `NvUnlockTool\`）。**发布说明正文必须保留 `SHA-256：<64 位十六进制>` 一行**——v1.4.0 起的软件内更新靠它校验更新包完整性与展示哈希。
 
 ## 📁 项目结构
 
@@ -382,7 +399,8 @@ nv-uefi-unlocker-ui/
 │  ├─ test_partition.py      # 建立 NVUEFI 临时启动分区：尺寸阶梯 / 卷复用 / 失败归类 / 部署报错
 │  ├─ test_uefi.py           # 固件启动环境探测（UEFI/启动顺序不可读/Legacy/读取失败/未知）与启动模式徽章测试
 │  ├─ test_diag_bundle.py    # 排查增强（置顶回读校验 / 提示文案 / 导出诊断包 zip / 界面导出方法）
-│  ├─ preview_families.py / preview_donate.py  # 离屏界面预览（多家族场景 / 打赏弹窗，输出到 tests/）
+│  ├─ test_update.py         # 软件内更新（版本比较 / Release 解析 / 双平台回退 / 本地 HTTP 下载+SHA-256+解压 / 应用脚本 / 弹窗状态机）
+│  ├─ preview_families.py / preview_donate.py / preview_update.py  # 离屏界面预览（多家族场景 / 打赏弹窗 / 更新弹窗，输出到 tests/）
 │  └─ test_parse.py          # 真实 ssdiag 输出回归（缺少样例文件时跳过）
 ├─ LICENSE                   # GPL-2.0
 ├─ README.md
@@ -392,6 +410,15 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.4.0**
+  - **新增软件内更新**：右下角新增「检查更新」按钮（金色打赏按钮左侧，同一行、不撑高窗口）；启动约 1.2 秒后自动静默检查一次新版本，发现新版时按钮变为蓝色渐变 `↑ 发现新版 v1.x.y` 并在运行日志提示；点击打开「软件更新」弹窗。
+  - **检查更新**：Gitee API `releases/latest` 优先（国内直连快），失败自动回退 GitHub API；按数字比较版本号（`1.4.0 > 1.3.10`，不按字符串）；解析 Release 说明里的 `SHA-256`（GitHub 附件 `digest` 兜底）、win64 附件名与大小；无 SHA-256 的发布信息拒绝自动安装并提示手动下载。
+  - **下载与校验**：`立即更新` 后流式下载（约 64 MB，进度按 MB 与来源显示；主源失败/校验不符自动换另一平台同名附件；可取消），完成后比对 SHA-256；再安全解压（只允许 `NvUnlockTool/` 顶层、禁止 `..` 与绝对路径、必须含 `NvUnlockTool.exe`）到临时目录。
+  - **应用更新并重启**：生成 PowerShell 脚本（UTF-8 BOM）后台启动：等待当前进程退出 → `robocopy /E` 覆盖程序目录（不删除目录里其它文件）→ 写 `update_result.txt` → 启动新版本；下次启动在日志显示「已通过软件内更新升级到 v…」或「上次软件内更新未完成：…」并弹窗提示。过程写入 `C:\ProgramData\NvUnlockTool\update.log`；启动时自动清理残留临时目录。
+  - 正在检查核心 / 开核 / 还原时禁止开始更新；源码运行（非打包 exe）禁用「立即更新」并提示 `git pull`；环境变量 `NVTOOL_NO_UPDATE_CHECK=1` 可关闭启动自动检查。
+  - **强制停用旧版本**：最新 Release 说明里写 `最低支持版本：x.y.z` 或 `弃用版本：…` 即可生效（改说明即可，无需发新版）；被停用的旧程序启动后按钮变红 `⛔ v当前版本 已停用，点此更新`、自动弹出不可关闭的更新窗口（只能「立即更新」或「退出程序」，X / Esc 无效）；规则只对存在更新版本的客户端生效，最低支持版本按最新版本封顶。⚠ v1.3.10 及更早版本不联网，收不到此通知。
+  - 新增 `tests/test_update.py`（版本比较、Release 解析、双平台回退、强制停用规则与弹窗强制模式、本地 HTTP 真实下载 + SHA-256 + 解压安全、应用脚本实测、结果回读、弹窗状态机）与 `tests/preview_update.py`（含强制停用态截图 `preview_update_forced.png`）；`preview_families` 15 场景仍全部 `RESULT: OK`（rtx4090_can 仍为 1280×1039）。
+  - 注意：v1.3.10 及更早版本没有此功能，需要手动下载一次 v1.4.0；之后发布新版本（附件 `NvUnlockTool-v{版本}-win64.zip`，说明含 `SHA-256：…`）用户即可在软件内直接更新。
 - **v1.3.10**
   - **修复 v1.3.9 误报「开核失败：displayorder 为空（uefi-no-order）」**：`bcdedit /enum {fwbootmgr}` 的 `displayorder` 里 Windows Boot Manager 常显示为别名 `{bootmgr}`（不是 36 位 GUID；只装 Windows 的机器常见只有 `displayorder {bootmgr}`）。v1.3.9 的 `parse_fwbootmgr` 只认 GUID，整行不匹配 → `order=[]` → 被误判为「displayorder 为空」并中止开核，而固件启动顺序其实完全正常。
   - 修复：`parse_fwbootmgr` 同时识别 `{bootmgr}` 等 `{…}` 别名，别名与 GUID 混排或续行夹着别名时都会继续读完后续项；`fw_entries` 识别 `/enum firmware` 里的 `{bootmgr}` 项以取得描述（Windows Boot Manager）；`fw_boot_order` 的 `first` / `order` / `our_pos` 与 `verify_legacy_head` 的置顶回读校验按含别名的完整列表计算。真正的空 `displayorder`（第三方引导接管 / 主板锁定启动顺序等）仍按 v1.3.9 的提示中止。

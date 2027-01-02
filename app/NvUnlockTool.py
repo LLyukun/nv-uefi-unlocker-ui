@@ -20,10 +20,15 @@ import threading
 import subprocess
 import traceback
 import zipfile
+import hashlib
+import tempfile
+import urllib.request
+import urllib.error
+import urllib.parse
 from pathlib import Path
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize, QObject
 from PySide6.QtGui import QFont, QIcon, QTextCursor, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -32,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.3.10"
+APP_VER = "1.4.0"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -1934,6 +1939,570 @@ def write_diag_bundle(zip_path, report_text="", boot_diag=None, deploy_info=None
     return p, len(files)
 
 
+# ------------------------------------------------- in-app update (v1.4.0) ----
+# 软件内更新：查询 GitHub / Gitee 最新 Release（Gitee 优先，中国大陆直连快；失败自动回退
+# GitHub），比较版本号，下载 win64 zip，校验 Release 说明中的 SHA-256，解压到临时目录，
+# 再由一个独立 PowerShell 脚本等本进程退出后 robocopy 覆盖程序目录并重新启动新版本。
+# 发布约定（发布脚本必须遵守）：
+#   1) 附件名 NvUnlockTool-v{版本}-win64.zip，zip 顶层目录为 NvUnlockTool/；
+#   2) Release 说明正文包含“SHA-256：<64 位十六进制>”（自动更新靠它校验完整性）。
+# 可选：在最新 Release 说明里写下面任一行即可“强制停用”旧版本（改说明即生效，无需发新版）：
+#   - “最低支持版本：1.5.0”（或 MIN_VERSION: 1.5.0）——低于它的版本必须更新后才能继续使用；
+#   - “弃用版本：1.4.0, 1.4.1”（或 DEPRECATED: ...）——点名停用某些具体版本。
+# 规则只对“存在更新版本”的客户端生效，且最低支持版本不会超过最新版本号（避免把最新版自己锁死）。
+UPDATE_REPO_OWNER = "LLyukun"
+UPDATE_REPO = "nv-uefi-unlocker-ui"
+UPDATE_GITEE_API = f"https://gitee.com/api/v5/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO}/releases/latest"
+UPDATE_GITHUB_API = f"https://api.github.com/repos/{UPDATE_REPO_OWNER}/{UPDATE_REPO}/releases/latest"
+UPDATE_DL_BASE = {
+    "gitee": f"https://gitee.com/{UPDATE_REPO_OWNER}/{UPDATE_REPO}/releases/download",
+    "github": f"https://github.com/{UPDATE_REPO_OWNER}/{UPDATE_REPO}/releases/download",
+}
+UPDATE_SRC_LABEL = {"gitee": "Gitee（码云）", "github": "GitHub"}
+
+
+class UpdateCancelled(Exception):
+    """用户取消了更新下载。"""
+
+
+def version_tuple(v):
+    """'v1.4.0' / '1.4.0' → (1, 4, 0)；无法解析返回空元组。"""
+    m = re.match(r"^\s*v?(\d+(?:\.\d+)*)", str(v or ""), re.I)
+    if not m:
+        return ()
+    return tuple(int(x) for x in m.group(1).split("."))
+
+
+def is_newer_version(new, cur) -> bool:
+    """按数字比较版本号（1.4.0 > 1.3.10；不会按字符串误判）。"""
+    a, b = version_tuple(new), version_tuple(cur)
+    if not a or not b:
+        return False
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return a > b
+
+
+def _net_err_text(e) -> str:
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}"
+    if isinstance(e, urllib.error.URLError):
+        r = e.reason
+        if isinstance(r, TimeoutError):
+            return "连接超时"
+        return str(r) or "网络不可达"
+    if isinstance(e, TimeoutError):
+        return "连接超时"
+    return f"{type(e).__name__}: {e}"
+
+
+def _http_get_json(url, timeout=8.0, headers=None):
+    hdr = {"User-Agent": f"NvUnlockTool/{APP_VER}", "Accept": "application/json"}
+    if headers:
+        hdr.update(headers)
+    req = urllib.request.Request(url, headers=hdr)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw.decode("utf-8-sig", "replace"))
+
+
+def extract_update_sha256(text) -> str:
+    """从 Release 说明正文里取 SHA-256（支持“SHA-256：`xxx`”“SHA256: xxx”等写法）。"""
+    t = str(text or "")
+    m = re.search(r"SHA-?256\s*[：:]\s*`?([0-9a-fA-F]{64})`?", t, re.I)
+    if m:
+        return m.group(1).lower()
+    m = re.search(r"SHA-?256[^\n]{0,24}?([0-9a-fA-F]{64})", t, re.I)
+    return m.group(1).lower() if m else ""
+
+
+def extract_min_supported(text) -> str:
+    """从 Release 说明里取“最低支持版本”（低于它的旧版会被强制停用）；没有返回空串。"""
+    t = str(text or "")
+    m = re.search(
+        r"(?:最低支持版本|最低版本|min[_-]?(?:supported?|imum|version)(?:[_-]?version)?)\s*[：:]\s*`?v?(\d+(?:\.\d+)*)",
+        t, re.I)
+    if not m:
+        return ""
+    ver = version_tuple(m.group(1))
+    return ".".join(str(x) for x in ver) if ver else ""
+
+
+def extract_banned_versions(text) -> list:
+    """从 Release 说明里取被点名停用的版本列表（如“弃用版本：1.4.0, 1.4.1”）。"""
+    t = str(text or "")
+    m = re.search(
+        r"(?:停用版本|弃用版本|(?:banned|deprecated)(?:[_-]?versions?)?)\s*[：:]\s*([^\n]+)",
+        t, re.I)
+    if not m:
+        return []
+    out = []
+    for tok in re.findall(r"v?\d+(?:\.\d+)+", m.group(1)):
+        ver = version_tuple(tok)
+        s = ".".join(str(x) for x in ver)
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def parse_update_release(data, source):
+    """把 Gitee / GitHub 的 Release JSON 规范化为更新信息；不合法返回 None。"""
+    if not isinstance(data, dict):
+        return None
+    tag = str(data.get("tag_name") or "").strip()
+    ver = version_tuple(tag)
+    if not ver:
+        return None
+    ver_s = ".".join(str(x) for x in ver)
+    notes = str(data.get("body") or "")
+    sha = ""
+    zip_name = ""
+    zip_url = ""
+    zip_size = 0
+    for a in (data.get("assets") or []):
+        if not isinstance(a, dict):
+            continue
+        nm = str(a.get("name") or "")
+        if nm.lower().startswith("nvunlocktool") and nm.lower().endswith("-win64.zip"):
+            zip_name = nm
+            zip_url = str(a.get("browser_download_url") or a.get("url") or "")
+            try:
+                zip_size = int(a.get("size") or a.get("file_size") or 0)
+            except Exception:
+                zip_size = 0
+            dg = str(a.get("digest") or "").strip().lower()
+            if dg.startswith("sha256:") and len(dg) == 71:
+                sha = dg.split(":", 1)[1]
+            break
+    if not sha:
+        sha = extract_update_sha256(notes)
+    if not zip_name:
+        zip_name = f"NvUnlockTool-v{ver_s}-win64.zip"
+    if not zip_url:
+        zip_url = f"{UPDATE_DL_BASE[source]}/{tag}/{zip_name}"
+    return {
+        "version": ver_s, "tag": tag, "source": source, "notes": notes,
+        "zip_name": zip_name, "zip_url": zip_url, "zip_size": zip_size, "sha256": sha,
+        "min_supported": extract_min_supported(notes),
+        "banned": extract_banned_versions(notes),
+    }
+
+
+def _same_version(a, b) -> bool:
+    """语义相等的版本号（1.4 == 1.4.0）。"""
+    ta, tb = version_tuple(a), version_tuple(b)
+    if not ta or not tb:
+        return False
+    n = max(len(ta), len(tb))
+    return ta + (0,) * (n - len(ta)) == tb + (0,) * (n - len(tb))
+
+
+def is_deprecated_version(cur, info) -> bool:
+    """当前版本是否已被作者强制停用（依据最新 Release 说明里的最低支持版本 / 弃用版本）。
+
+    只对“有更新版本可装”的客户端判停用（最新版不会把自己锁死）；最低支持版本若写得比
+    最新版本还高，按最新版本封顶，避免出现“更新到最新仍被停用”的死循环。
+    """
+    if not info or not is_newer_version(info.get("version") or "", cur):
+        return False
+    cur_s = ".".join(str(x) for x in version_tuple(cur)) or str(cur or "")
+    ms = info.get("min_supported") or ""
+    if ms:
+        latest = info.get("version") or ""
+        ms_eff = latest if is_newer_version(ms, latest) else ms
+        if is_newer_version(ms_eff, cur_s):
+            return True
+    banned = [str(b) for b in (info.get("banned") or [])]
+    return any(_same_version(cur, b) for b in banned)
+
+
+def check_latest_release(current=None, timeout=8.0, sources=("gitee", "github")):
+    """查询最新正式版并与当前版本比较；Gitee 优先，失败自动回退 GitHub。"""
+    cur = str(current or APP_VER)
+    errs = []
+    for src in sources:
+        url = UPDATE_GITEE_API if src == "gitee" else (UPDATE_GITHUB_API if src == "github" else "")
+        if not url:
+            continue
+        label = UPDATE_SRC_LABEL.get(src, src)
+        try:
+            data = _http_get_json(url, timeout=timeout)
+            info = parse_update_release(data, src)
+            if not info:
+                errs.append(f"{label}：返回内容无法解析")
+                continue
+            info["has_update"] = is_newer_version(info["version"], cur)
+            info["current"] = cur
+            info["deprecated"] = is_deprecated_version(cur, info)
+            return {"ok": True, "has_update": info["has_update"], "current": cur,
+                    "latest": info, "deprecated": info["deprecated"], "error": ""}
+        except Exception as e:
+            errs.append(f"{label}：{_net_err_text(e)}")
+    return {"ok": False, "has_update": False, "current": cur, "latest": None,
+            "deprecated": False, "error": "无法连接更新服务器（" + "；".join(errs) + "）"}
+
+
+def update_download_urls(info):
+    """下载源列表：发布来源平台优先，另一平台同名附件作备用（同一份 SHA-256）。"""
+    src0 = str(info.get("source") or "")
+    if src0 == "gitee":
+        order = ["gitee", "github"]
+    elif src0 == "github":
+        order = ["github", "gitee"]
+    else:
+        order = ([src0] if src0 else []) + ["gitee", "github"]
+    tag = str(info.get("tag") or "")
+    name = str(info.get("zip_name") or "")
+    urls = []
+    for src in order:
+        url = str(info.get("zip_url") or "") if src == info.get("source") else ""
+        if not url and tag and name and src in UPDATE_DL_BASE:
+            url = f"{UPDATE_DL_BASE[src]}/{tag}/{name}"
+        label = UPDATE_SRC_LABEL.get(src, src or "更新源")
+        if url and all(url != u for _l, u in urls):
+            urls.append((label, url))
+    return urls
+
+
+def sha256_file(path) -> str:
+    h = hashlib.sha256()
+    with open(str(path), "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def update_work_dir(version, root=None) -> Path:
+    base = Path(root) if root else Path(tempfile.gettempdir())
+    safe = re.sub(r"[^0-9A-Za-z._-]", "_", str(version or "new"))
+    return base / f"NvUnlockTool_update_{safe}"
+
+
+def cleanup_old_updates(root=None) -> int:
+    """清理上次更新残留的临时目录（启动时尽力而为，不影响主流程）。"""
+    base = Path(root) if root else Path(tempfile.gettempdir())
+    n = 0
+    try:
+        for p in base.glob("NvUnlockTool_update_*"):
+            try:
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                    if not p.exists():
+                        n += 1
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return n
+
+
+def download_update_file(url, dest, progress=None, cancel=None, label="", expect_size=0, timeout=30.0) -> int:
+    """流式下载到 dest；progress(done_bytes, total_bytes, label)；cancel（threading.Event）置位则中止。"""
+    hdr = {"User-Agent": f"NvUnlockTool/{APP_VER}", "Accept": "*/*"}
+    req = urllib.request.Request(str(url), headers=hdr)
+    got = 0
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        try:
+            total = int((r.headers.get("Content-Length") or "0").strip())
+        except Exception:
+            total = 0
+        if total <= 0:
+            try:
+                total = int(expect_size or 0)
+            except Exception:
+                total = 0
+        if progress:
+            progress(0, total, label)
+        last_t = 0.0
+        with open(str(dest), "wb") as f:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise UpdateCancelled()
+                chunk = r.read(262144)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if progress and (time.time() - last_t >= 0.08):
+                    last_t = time.time()
+                    progress(got, total, label)
+        if progress:
+            progress(got, max(total, got), label)
+    if expect_size and int(expect_size) > 0 and got != int(expect_size):
+        raise IOError(f"下载大小不符（期望 {int(expect_size)} 字节，实际 {got} 字节）")
+    return got
+
+
+def extract_update_zip(zip_path, dest_dir, top="NvUnlockTool") -> Path:
+    """安全解压更新包（只允许 NvUnlockTool/ 顶层、禁止 .. 与绝对路径），返回 NvUnlockTool 目录。"""
+    dest = Path(dest_dir)
+    with zipfile.ZipFile(str(zip_path)) as z:
+        names = z.namelist()
+        if not names:
+            raise ValueError("更新包为空")
+        for n in names:
+            nn = str(n).replace("\\", "/")
+            if nn.startswith("/") or re.match(r"^[A-Za-z]:", nn) or ".." in nn.split("/"):
+                raise ValueError("更新包含有非法路径：" + str(n))
+            if not (nn == top or nn.startswith(top + "/")):
+                raise ValueError("更新包结构异常（缺少 " + top + "/ 顶层目录）：" + str(n))
+        z.extractall(str(dest))
+    app = dest / top
+    if not (app / "NvUnlockTool.exe").is_file():
+        raise ValueError("更新包不完整：缺少 NvUnlockTool.exe")
+    return app
+
+
+def prepare_update(info, root=None, progress=None, cancel=None):
+    """下载 → 校验 SHA-256（失败换备用源）→ 解压到临时目录。返回 stage/work/version。"""
+    if not isinstance(info, dict):
+        raise ValueError("更新信息无效")
+    ver = str(info.get("version") or "")
+    sha = str(info.get("sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise ValueError("发布信息里缺少 SHA-256 校验值，无法在软件内自动更新；"
+                         "请到 GitHub / Gitee 的 Release 页面手动下载最新版本。")
+    work = update_work_dir(ver, root)
+    if work.exists():
+        shutil.rmtree(work, ignore_errors=True)
+    if work.exists():
+        work = work.parent / f"{work.name}_{int(time.time())}"
+    work.mkdir(parents=True, exist_ok=True)
+    zip_name = str(info.get("zip_name") or f"NvUnlockTool-v{ver}-win64.zip")
+    zip_path = work / zip_name
+    urls = update_download_urls(info)
+    if not urls:
+        raise ValueError("发布信息里没有可用的下载地址")
+    errs = []
+    ok_dl = False
+    for label, url in urls:
+        if cancel is not None and cancel.is_set():
+            raise UpdateCancelled()
+        try:
+            try:
+                if zip_path.exists():
+                    zip_path.unlink()
+            except Exception:
+                pass
+            download_update_file(url, zip_path, progress=progress, cancel=cancel, label=label,
+                                 expect_size=info.get("zip_size") or 0)
+            got = sha256_file(zip_path)
+            if got != sha:
+                raise ValueError(f"SHA-256 校验失败（期望 {sha[:12]}…，实际 {got[:12]}…）")
+            ok_dl = True
+            break
+        except UpdateCancelled:
+            raise
+        except Exception as e:
+            if isinstance(e, ValueError):
+                errs.append(f"{label}：{e}")
+            else:
+                errs.append(f"{label}：{_net_err_text(e)}")
+            try:
+                if zip_path.exists():
+                    zip_path.unlink()
+            except Exception:
+                pass
+    if not ok_dl:
+        raise RuntimeError("下载更新包失败（" + "；".join(errs) + "）")
+    if cancel is not None and cancel.is_set():
+        raise UpdateCancelled()
+    stage = extract_update_zip(zip_path, work)
+    try:
+        zip_path.unlink()
+    except Exception:
+        pass
+    return {"ok": True, "version": ver, "work": str(work), "stage": str(stage)}
+
+
+UPDATE_APPLY_PS1 = r"""param(
+  [int]$WaitPid = 0,
+  [string]$Src = '',
+  [string]$Dst = '',
+  [string]$Exe = '',
+  [string]$Log = '',
+  [string]$Result = '',
+  [string]$Ver = ''
+)
+$ErrorActionPreference = 'Stop'
+function Write-Log([string]$m) {
+  try {
+    $line = ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m)
+    Add-Content -LiteralPath $Log -Value $line -Encoding UTF8
+  } catch {}
+}
+Write-Log ("apply update v{0} start; wait pid {1}" -f $Ver, $WaitPid)
+$ok = $false
+$last = ''
+try {
+  if ($WaitPid -gt 0) {
+    $p = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
+    if ($p) { try { $p.WaitForExit(120000) | Out-Null } catch {} }
+    for ($i = 0; $i -lt 60; $i++) {
+      if (-not (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  Write-Log "old process exited"
+  $rc = Join-Path $env:SystemRoot 'System32\robocopy.exe'
+  for ($i = 1; $i -le 8; $i++) {
+    $out = & $rc $Src $Dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP 2>&1
+    $code = $LASTEXITCODE
+    if ($code -lt 8) { $ok = $true; break }
+    $last = ("robocopy exit {0}" -f $code)
+    Write-Log ("copy attempt {0} failed: {1}" -f $i, $last)
+    Start-Sleep -Milliseconds 700
+  }
+  if (-not $ok) { throw ("copy failed: " + $last) }
+  Write-Log "copy ok"
+  try {
+    if (Test-Path -LiteralPath $Result) { Remove-Item -LiteralPath $Result -Force -ErrorAction SilentlyContinue }
+    Set-Content -LiteralPath $Result -Value ("OK " + $Ver) -Encoding UTF8
+  } catch {}
+  Start-Process -FilePath $Exe
+  Write-Log "new version started"
+} catch {
+  $msg = $_.Exception.Message
+  Write-Log ("FAIL " + $msg)
+  try { Set-Content -LiteralPath $Result -Value ("FAIL " + $msg) -Encoding UTF8 } catch {}
+  try { if (Test-Path -LiteralPath $Exe) { Start-Process -FilePath $Exe } } catch {}
+} finally {
+  try { if ($Src -and (Test-Path -LiteralPath $Src)) { Remove-Item -LiteralPath $Src -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
+}
+"""
+
+
+def write_update_apply_script(work_dir) -> Path:
+    """把应用更新的 PowerShell 脚本写到工作目录（UTF-8 BOM，兼容 PowerShell 5.1 中文）。"""
+    p = Path(work_dir) / "apply_update.ps1"
+    p.write_text(UPDATE_APPLY_PS1, encoding="utf-8-sig")
+    return p
+
+
+def update_result_path() -> Path:
+    return data_dir() / "update_result.txt"
+
+
+def update_log_path() -> Path:
+    return data_dir() / "update.log"
+
+
+def build_update_apply_command(script, stage_app, ver, app_dir_path=None, exe_path=None,
+                               log_path=None, result_path=None, wait_pid=None, ps_exe=None):
+    dst = str(app_dir_path or app_dir())
+    exe = str(exe_path or (Path(dst) / "NvUnlockTool.exe"))
+    logs = str(log_path or update_log_path())
+    res = str(result_path or update_result_path())
+    pid = int(wait_pid if wait_pid is not None else os.getpid())
+    return [
+        ps_exe or find_powershell(),
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+        "-File", str(script),
+        "-WaitPid", str(pid), "-Src", str(stage_app), "-Dst", dst, "-Exe", exe,
+        "-Log", logs, "-Result", res, "-Ver", str(ver),
+    ]
+
+
+def launch_update_apply(stage_app, ver, work, **kw):
+    """写脚本并后台启动：等本进程退出 → robocopy 覆盖程序目录 → 写结果并启动新版本。"""
+    script = write_update_apply_script(work)
+    cmd = build_update_apply_command(script, stage_app, ver, **kw)
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0
+    flags = CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True,
+                         creationflags=flags, startupinfo=si)
+    return p, cmd
+
+
+def consume_update_result(result_file=None) -> str:
+    """读取并删除上次更新脚本留下的结果（"OK 1.4.0" / "FAIL 原因"）。"""
+    p = Path(result_file) if result_file else update_result_path()
+    try:
+        if p.is_file():
+            txt = p.read_text(encoding="utf-8-sig", errors="replace").strip()
+            try:
+                p.unlink()
+            except Exception:
+                pass
+            return txt
+    except Exception:
+        pass
+    return ""
+
+
+def update_supported() -> bool:
+    """应用内覆盖更新只在打包后的 exe 下可用（源码运行请 git pull）。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+def md_to_plain(text) -> str:
+    """把 Release 说明里的常见 Markdown 转成纯文本（更新弹窗里更易读）。"""
+    out = []
+    for line in str(text or "").replace("\r\n", "\n").split("\n"):
+        s = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)
+        s = re.sub(r"^\s{0,3}>\s?", "", s)
+        s = s.replace("**", "").replace("__", "").replace("`", "")
+        s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1（\2）", s)
+        out.append(s)
+    return "\n".join(out).strip()
+
+
+class _UpdateSignal(QObject):
+    """后台线程 → 主线程的信号桥（自动检查更新用）。"""
+    checked = Signal(dict)
+
+
+class UpdateCheckWorker(QThread):
+    done = Signal(dict)
+
+    def __init__(self, parent=None, current=None, timeout=8.0):
+        super().__init__(parent)
+        self.current = current or APP_VER
+        self.timeout = timeout
+
+    def run(self):
+        try:
+            res = check_latest_release(self.current, timeout=self.timeout)
+        except Exception as e:
+            res = {"ok": False, "has_update": False, "current": self.current,
+                   "latest": None, "error": f"检查更新失败：{e}"}
+        self.done.emit(res)
+
+
+class UpdateDownloadWorker(QThread):
+    progress = Signal(int, int, str)
+    done = Signal(dict)
+
+    def __init__(self, info, root=None, parent=None):
+        super().__init__(parent)
+        self.info = info or {}
+        self.root = root
+        self._cancel = threading.Event()
+
+    def cancel_update(self):
+        self._cancel.set()
+
+    def run(self):
+        try:
+            res = prepare_update(self.info, root=self.root,
+                                 progress=self._emit_progress, cancel=self._cancel)
+        except UpdateCancelled:
+            res = {"ok": False, "cancelled": True}
+        except Exception as e:
+            res = {"ok": False, "error": str(e)}
+        self.done.emit(res)
+
+    def _emit_progress(self, done, total, label):
+        try:
+            self.progress.emit(int(done), int(total), str(label))
+        except Exception:
+            pass
+
+
 # ------------------------------------------------------------ powershell ----
 
 PS_PARTITION = r"""
@@ -3754,6 +4323,15 @@ QPushButton#mini:hover { background: #1c2c47; }
 QPushButton#donate { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #f59e0b, stop:1 #fb923c); color: #1a1205; border: 1px solid #fcd34d; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 800; }
 QPushButton#donate:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #fbbf24, stop:1 #fdba74); border-color: #fef3c7; }
 QPushButton#donate:pressed { background: #d97706; }
+QPushButton#update { background: #16233a; color: #93c5fd; border: 1px solid #2a3b59; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 700; }
+QPushButton#update:hover { background: #1c2c47; border-color: #3b82f6; color: #bfdbfe; }
+QPushButton#update:pressed { background: #12203a; }
+QPushButton#updateHot { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #2563eb); color: #ffffff; border: 1px solid #93c5fd; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 800; }
+QPushButton#updateHot:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #60a5fa, stop:1 #3b82f6); border-color: #bfdbfe; }
+QPushButton#updateHot:pressed { background: #1d4ed8; }
+QPushButton#updateBan { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #dc2626, stop:1 #b91c1c); color: #ffffff; border: 1px solid #fca5a5; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 800; }
+QPushButton#updateBan:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ef4444, stop:1 #dc2626); border-color: #fecaca; }
+QPushButton#updateBan:pressed { background: #991b1b; }
 QLabel#bootmode { border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
 QPlainTextEdit#log { background: #070d18; color: #9fb3cc; border: 1px solid #1b2a42; border-radius: 10px; font-family: Consolas, "Courier New", monospace; font-size: 12px; padding: 5px; }
 QProgressBar#busy { background: #101c31; border: none; border-radius: 2px; }
@@ -3857,6 +4435,11 @@ class MainWindow(QMainWindow):
         self.log_expanded = False
         self.boot_probe = {}
         self._probe_thr = None
+        self._pending_update = None
+        self._force_update_active = False
+        self._auto_upd_running = False
+        self._upd_bridge = _UpdateSignal(self)
+        self._upd_bridge.checked.connect(self._on_auto_update_checked)
         self._tick = QTimer(self)
         self._tick.setInterval(1000)
         self._tick.timeout.connect(self._on_tick)
@@ -3864,6 +4447,7 @@ class MainWindow(QMainWindow):
         self._refresh_static()
         QTimer.singleShot(80, self.refresh_boot_mode)
         QTimer.singleShot(250, self.do_check)
+        QTimer.singleShot(1200, self._startup_tasks)
 
     # ---------- ui construction
     def _init_window_size(self):
@@ -4136,6 +4720,13 @@ class MainWindow(QMainWindow):
         self.lbl_foot2 = QLabel("开核会修改驱动注册表、磁盘分区与固件启动项，请先阅读说明", objectName="subtitle")
         self.lbl_foot2.setWordWrap(True)
         frow.addWidget(self.lbl_foot2, 1)
+        self.btn_update = QPushButton("检查更新")
+        self.btn_update.setObjectName("update")
+        self.btn_update.setCursor(Qt.PointingHandCursor)
+        self.btn_update.setToolTip(f"当前版本 v{APP_VER}：检查 GitHub / Gitee 上的最新正式版，"
+                                   "可在软件内直接下载、校验并更新（启动时自动检查一次）")
+        self.btn_update.clicked.connect(self.open_update)
+        frow.addWidget(self.btn_update, 0, Qt.AlignRight | Qt.AlignVCenter)
         self.btn_donate = QPushButton("♥ 打赏作者")
         self.btn_donate.setObjectName("donate")
         self.btn_donate.setCursor(Qt.PointingHandCursor)
@@ -4593,6 +5184,121 @@ class MainWindow(QMainWindow):
             dlg.exec()
         except Exception as e:
             QMessageBox.information(self, "打赏作者", "收款码打开失败：" + str(e))
+
+    # ---------- in-app update
+    def _startup_tasks(self):
+        """启动后台任务：读取上次更新结果、清理残留临时目录、静默检查新版本。"""
+        try:
+            res = consume_update_result()
+            if res:
+                if res.upper().startswith("OK"):
+                    self.logline(f"✔ 已通过软件内更新升级到 v{APP_VER}。")
+                elif res.upper().startswith("FAIL"):
+                    msg = res[4:].strip()
+                    self.logline("⚠ 上次软件内更新未完成：" + msg)
+                    QMessageBox.warning(
+                        self, "更新未完成",
+                        "上次软件内更新没有完成：\n" + (msg or "未知错误") +
+                        "\n\n当前仍是更新前的版本。请重新点右下角「检查更新」重试，"
+                        "或到 GitHub / Gitee 的 Release 页面手动下载最新版压缩包。")
+        except Exception:
+            pass
+        try:
+            threading.Thread(target=cleanup_old_updates, daemon=True, name="nv-upd-clean").start()
+        except Exception:
+            pass
+        try:
+            if not os.environ.get("NVTOOL_NO_UPDATE_CHECK"):
+                self.auto_check_update()
+        except Exception:
+            pass
+
+    def auto_check_update(self):
+        """静默检查新版本（后台线程，不阻塞界面；仅发现新版本时高亮更新按钮）。"""
+        if os.environ.get("NVTOOL_NO_UPDATE_CHECK"):
+            return
+        if self._auto_upd_running:
+            return
+        self._auto_upd_running = True
+        br = self._upd_bridge
+
+        def _work():
+            try:
+                res = check_latest_release(APP_VER, timeout=8.0)
+            except Exception as e:
+                res = {"ok": False, "has_update": False, "latest": None, "error": str(e)}
+            try:
+                br.checked.emit(res)
+            except Exception:
+                pass
+        try:
+            threading.Thread(target=_work, daemon=True, name="nv-check-update").start()
+        except Exception:
+            self._auto_upd_running = False
+
+    def _on_auto_update_checked(self, res):
+        self._auto_upd_running = False
+        try:
+            if not res or not res.get("ok") or not res.get("has_update"):
+                return
+            info = res.get("latest") or {}
+            ver = info.get("version") or ""
+            if not ver or not is_newer_version(ver, APP_VER):
+                return
+            self._pending_update = info
+            if res.get("deprecated"):
+                # 当前版本已被作者强制停用：红色徽章 + 日志 + 直接弹出不可关闭的更新窗口
+                self._force_update_active = True
+                self._set_update_badge(ver, forced=True)
+                self.logline(
+                    f"⛔ 当前版本 v{APP_VER} 已被作者停用，必须更新到 v{ver} 后才能继续使用。")
+                QTimer.singleShot(0, self._open_forced_update)
+                return
+            self._set_update_badge(ver)
+            self.logline(f"发现新版本 v{ver}（当前 v{APP_VER}）：点右下角「↑ 发现新版 v{ver}」可在软件内直接更新。")
+        except Exception:
+            pass
+
+    def _set_update_badge(self, ver, forced=False):
+        try:
+            if forced:
+                self.btn_update.setObjectName("updateBan")
+                self.btn_update.setText(f"⛔ v{APP_VER} 已停用，点此更新")
+                self.btn_update.setToolTip(
+                    f"当前版本 v{APP_VER} 已被作者停用，必须更新到 v{ver} 后才能继续使用。\n"
+                    "点此立即更新（下载后自动校验 SHA-256，更新完自动重启）。")
+            else:
+                self.btn_update.setObjectName("updateHot")
+                self.btn_update.setText(f"↑ 发现新版 v{ver}")
+                self.btn_update.setToolTip(
+                    f"发现新版本 v{ver}（当前 v{APP_VER}）\n点此查看更新内容并在软件内一键更新"
+                    "（下载后自动校验 SHA-256，更新完自动重启）。")
+            self.btn_update.style().unpolish(self.btn_update)
+            self.btn_update.style().polish(self.btn_update)
+            self.btn_update.update()
+        except Exception:
+            pass
+
+    def _open_forced_update(self):
+        """自动弹出的强制更新窗口：只能更新或退出，不能继续使用旧版。"""
+        try:
+            dlg = UpdateDialog(self, current=APP_VER, forced=True)
+            dlg.exec()
+        except Exception as e:
+            QMessageBox.warning(self, "此版本已停用",
+                                "当前版本 v" + APP_VER + " 已被作者停用，必须更新后才能继续使用。\n\n"
+                                "打开更新窗口失败：" + str(e) +
+                                "\n请到 Gitee / GitHub 的 Release 页面手动下载最新版。")
+        QApplication.quit()
+
+    def open_update(self):
+        try:
+            dlg = UpdateDialog(self, current=APP_VER, forced=bool(getattr(self, "_force_update_active", False)))
+            dlg.exec()
+            if dlg.forced:
+                QApplication.quit()
+        except Exception as e:
+            QMessageBox.information(self, "检查更新", "打开更新窗口失败：" + str(e))
 
     def _pill(self, kind, text=None):
         self.pill.setText(text or PILL_TEXT.get(kind, kind))
@@ -5133,6 +5839,366 @@ class MainWindow(QMainWindow):
         self.logline("✖ 还原失败：" + msg)
         QMessageBox.critical(self, "还原失败", msg[:1500])
         QTimer.singleShot(0, self._fit_window_height)
+
+
+class UpdateDialog(QDialog):
+    """软件内更新：检查版本 → 展示更新内容 → 下载 / 校验 SHA-256 / 解压 → 退出并由脚本应用更新重启。"""
+
+    def __init__(self, parent=None, current=None, auto_start=True, forced=False):
+        super().__init__(parent)
+        self.current = str(current or APP_VER)
+        self.info = None
+        self.result = None
+        self.state = "idle"
+        self.forced = bool(forced)      # True：旧版已停用，只能更新或退出（不可关闭/稍后）
+        self._allow_close = False
+        self._check_worker = None
+        self._dl_worker = None
+        self._note_normal = (
+            "更新包约 64 MB（只含程序本体与解锁组件，不含你的部署状态与报告）。下载后自动校验 "
+            "SHA-256；安装完成后程序会自动重启，已部署的开核状态不受影响。")
+        self._note_forced = (
+            "此版本已被作者停用，必须更新后才能继续使用。更新包约 64 MB（不含你的部署状态与报告），"
+            "下载后自动校验 SHA-256，安装完成后自动重启；若无法更新，请点「退出程序」并到 "
+            "Gitee / GitHub 的 Release 页面手动下载最新版。")
+        self.setWindowTitle("此版本已停用" if self.forced else "软件更新")
+        self.setModal(True)
+        self.setObjectName("updlg")
+        self.setMinimumWidth(560)
+        try:
+            ic = load_icon()
+            if not ic.isNull():
+                self.setWindowIcon(ic)
+        except Exception:
+            pass
+        self.setStyleSheet(
+            "QDialog#updlg { background:#0d1829; }"
+            "QLabel#utitle { color:#f8fafc; font-size:16px; font-weight:700; }"
+            "QLabel#uver { color:#cbd5e1; font-size:13px; }"
+            "QLabel#ucap { color:#e2e8f0; font-size:12px; font-weight:700; }"
+            "QLabel#ustat { color:#93c5fd; font-size:12px; }"
+            "QLabel#unote { color:#7f92ad; font-size:11px; }"
+            "QPlainTextEdit#unotes { background:#0a1424; color:#cbd5e1; border:1px solid #23324b;"
+            " border-radius:8px; font-size:12px; }"
+            "QProgressBar#uprog { background:#101c31; border:1px solid #23324b; border-radius:5px; }"
+            "QProgressBar#uprog::chunk { background:#3b82f6; border-radius:4px; }"
+            # 本弹窗按钮固定 34px 高：覆盖全局 ghost 的 11px 上下 padding，避免文字被裁切
+            "QPushButton#ghost { padding: 0px 16px; font-size: 13px; }"
+            "QPushButton#updateGo { background:#16a34a; color:#ffffff; border:none; border-radius:8px;"
+            " padding:0px 20px; font-size:13px; font-weight:700; }"
+            "QPushButton#updateGo:hover { background:#15803d; }"
+            "QPushButton#updateGo:disabled { background:#1f2c42; color:#5c6d85; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 18, 24, 16)
+        lay.setSpacing(9)
+        self.lbl_title = QLabel("软件更新", objectName="utitle")
+        lay.addWidget(self.lbl_title)
+        self.lbl_ver = QLabel("", objectName="uver")
+        self.lbl_ver.setWordWrap(True)
+        lay.addWidget(self.lbl_ver)
+        self.lbl_cap = QLabel("更新内容", objectName="ucap")
+        lay.addWidget(self.lbl_cap)
+        self.txt_notes = QPlainTextEdit()
+        self.txt_notes.setObjectName("unotes")
+        self.txt_notes.setReadOnly(True)
+        self.txt_notes.setFixedHeight(212)
+        self.txt_notes.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        lay.addWidget(self.txt_notes)
+        self.lbl_cap.hide()
+        self.txt_notes.hide()
+        self.pbar = QProgressBar(objectName="uprog")
+        self.pbar.setFixedHeight(12)
+        self.pbar.setTextVisible(False)
+        self.pbar.setRange(0, 100)
+        self.pbar.setValue(0)
+        self.pbar.hide()
+        lay.addWidget(self.pbar)
+        self.lbl_stat = QLabel("", objectName="ustat")
+        self.lbl_stat.setWordWrap(True)
+        lay.addWidget(self.lbl_stat)
+        self.lbl_note = QLabel(self._note_forced if self.forced else self._note_normal, objectName="unote")
+        self.lbl_note.setWordWrap(True)
+        lay.addWidget(self.lbl_note)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        self.btn_alt = QPushButton("关闭", objectName="ghost")
+        self.btn_alt.setCursor(Qt.PointingHandCursor)
+        self.btn_alt.setFixedHeight(34)
+        self.btn_alt.setMinimumWidth(96)
+        self.btn_alt.clicked.connect(self._on_alt)
+        self.btn_go = QPushButton("立即更新", objectName="updateGo")
+        self.btn_go.setCursor(Qt.PointingHandCursor)
+        self.btn_go.setFixedHeight(34)
+        self.btn_go.setMinimumWidth(112)
+        self.btn_go.clicked.connect(self.start_download)
+        self.btn_go.hide()
+        row.addWidget(self.btn_alt)
+        row.addWidget(self.btn_go)
+        lay.addLayout(row)
+        self.adjustSize()
+        if auto_start:
+            QTimer.singleShot(0, self.start_check)
+
+    # ---------- helpers
+    def _stat(self, text, error=False):
+        self.lbl_stat.setText(text or "")
+        self.lbl_stat.setStyleSheet("color:#fca5a5;" if error else "")
+
+    def _btn_primary(self, visible, text="立即更新", enabled=True):
+        self.btn_go.setText(text)
+        self.btn_go.setVisible(bool(visible))
+        self.btn_go.setEnabled(bool(enabled))
+
+    def _btn_alt(self, visible=True, text="稍后", enabled=True):
+        if self.forced and text in ("稍后", "关闭"):
+            text = "退出程序"
+        self.btn_alt.setText(text)
+        self.btn_alt.setVisible(bool(visible))
+        self.btn_alt.setEnabled(bool(enabled))
+
+    def _disconnect_workers(self):
+        for attr, sigs in (("_check_worker", ("done",)), ("_dl_worker", ("progress", "done"))):
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            for s in sigs:
+                try:
+                    getattr(w, s).disconnect()
+                except Exception:
+                    pass
+
+    # ---------- states
+    def start_check(self):
+        if self._check_worker is not None and self._check_worker.isRunning():
+            return
+        self.state = "checking"
+        self.info = None
+        self.result = None
+        self.lbl_title.setText("正在检查更新…")
+        self.lbl_ver.setText(f"当前版本 v{self.current}，正在连接更新服务器（Gitee / GitHub）…")
+        self.lbl_cap.hide()
+        self.txt_notes.hide()
+        self.pbar.hide()
+        self._stat(f"正在查询最新正式版（当前 v{self.current}），通常 1~8 秒。")
+        self._btn_primary(False)
+        self._btn_alt(True, "取消", True)
+        w = UpdateCheckWorker(self, current=self.current, timeout=8.0)
+        self._check_worker = w
+        w.done.connect(self._on_checked)
+        w.start()
+
+    def _on_checked(self, res):
+        if self.state != "checking":
+            return
+        if not res or not res.get("ok"):
+            err = (res or {}).get("error") or "未知错误"
+            self._show_error("检查更新失败",
+                             err + "\n\n请检查网络连接后重试；也可以到 GitHub / Gitee 的 Release 页面手动下载最新版。")
+            return
+        # 服务端声明当前版本已停用（最低支持版本 / 弃用版本）→ 切到强制更新模式
+        info = res.get("latest") or {}
+        if "deprecated" in res:
+            self.forced = bool(res.get("deprecated"))
+        elif "deprecated" in info:
+            self.forced = bool(info.get("deprecated"))
+        if not res.get("has_update"):
+            self._show_latest()
+            return
+        self.info = info
+        self.result = res
+        self._show_avail(info)
+
+    def _show_latest(self):
+        self.state = "latest"
+        self.lbl_title.setText("已是最新版本")
+        self.lbl_ver.setText(f"当前版本 v{self.current} 已是发布的最新正式版，无需更新。")
+        self.lbl_cap.hide()
+        self.txt_notes.hide()
+        self.pbar.hide()
+        self._stat("")
+        self._btn_primary(False)
+        self._btn_alt(True, "关闭", True)
+        self.adjustSize()
+
+    def _show_error(self, title, text):
+        self.state = "error"
+        if self.forced:
+            title = "此版本已停用 · " + title
+            text = ("当前版本 v" + self.current + " 已被作者停用，必须更新后才能继续使用。\n" + str(text) +
+                    "\n也可点「退出程序」后到 Gitee / GitHub 的 Release 页面手动下载最新版。")
+            self.setWindowTitle("此版本已停用")
+        self.lbl_title.setText(title)
+        self.lbl_ver.setText("")
+        self.lbl_cap.hide()
+        self.txt_notes.hide()
+        self.pbar.hide()
+        self._stat(text, error=True)
+        self._btn_alt(True, "关闭", True)
+        self._btn_primary(True, "重试", True)
+        self.adjustSize()
+
+    def _show_avail(self, info):
+        self.state = "avail"
+        self.info = info
+        ver = info.get("version") or "?"
+        src = UPDATE_SRC_LABEL.get(info.get("source") or "", str(info.get("source") or ""))
+        if self.forced:
+            self.setWindowTitle("此版本已停用")
+            self.lbl_title.setText(f"此版本已停用，必须更新到 v{ver}")
+            self.lbl_ver.setText(
+                f"当前版本 v{self.current} 已被作者停用，不能再继续使用。   →   最新版本 v{ver}（来源：{src}）")
+            self.lbl_note.setText(self._note_forced)
+        else:
+            self.lbl_title.setText(f"发现新版本 v{ver}")
+            self.lbl_ver.setText(f"当前版本 v{self.current}   →   最新版本 v{ver}（来源：{src}）")
+            self.lbl_note.setText(self._note_normal)
+        notes = str(info.get("notes") or "").strip()
+        self.txt_notes.setPlainText(md_to_plain(notes) or "（该版本没有填写更新说明）")
+        try:
+            self.txt_notes.verticalScrollBar().setValue(0)
+        except Exception:
+            pass
+        self.lbl_cap.show()
+        self.txt_notes.show()
+        self.pbar.hide()
+        sz = 0
+        try:
+            sz = int(info.get("zip_size") or 0)
+        except Exception:
+            sz = 0
+        sz_txt = f"约 {sz / 1048576:.1f} MB" if sz > 0 else "约 64 MB"
+        self._btn_alt(True, "稍后", True)
+        go_text = f"立即更新到 v{ver}" if self.forced else "立即更新"
+        if update_supported():
+            self._stat(f"更新包：{info.get('zip_name', '')}（{sz_txt}）；下载后自动校验 SHA-256。")
+            self._btn_primary(True, go_text, True)
+        else:
+            self._btn_primary(True, go_text, False)
+            if self.forced:
+                self._stat("当前以源码方式运行，不支持覆盖更新；此版本已停用，请用 git pull 获取新版本。", error=True)
+            else:
+                self._stat("当前以源码方式运行，不支持覆盖更新，请用 git pull 获取新版本。", error=True)
+        self.adjustSize()
+
+    # ---------- download / apply
+    def start_download(self):
+        if self.state in ("error", "idle", "checking"):
+            self.start_check()
+            return
+        if self.state != "avail" or not self.info:
+            return
+        if not update_supported():
+            self._stat("当前以源码方式运行，不支持覆盖更新，请用 git pull 获取新版本。", error=True)
+            return
+        par = self.parent()
+        if bool(getattr(par, "busy", False)):
+            self._stat("核心检查 / 开核 / 还原正在进行中，请等它完成后再点「立即更新」。", error=True)
+            return
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            return
+        self.state = "downloading"
+        self.pbar.setRange(0, 100)
+        self.pbar.setValue(0)
+        self.pbar.show()
+        self._stat("准备下载…")
+        self._btn_primary(False)
+        self._btn_alt(True, "取消下载", True)
+        w = UpdateDownloadWorker(self.info, parent=self)
+        self._dl_worker = w
+        w.progress.connect(self._on_dl_progress)
+        w.done.connect(self._on_dl_done)
+        w.start()
+
+    def _on_dl_progress(self, done, total, label):
+        if self.state != "downloading":
+            return
+        ver = (self.info or {}).get("version", "")
+        if total and total > 0:
+            self.pbar.setRange(0, int(total))
+            self.pbar.setValue(min(int(done), int(total)))
+            self._stat(f"正在下载 v{ver} … {done / 1048576:.1f} / {total / 1048576:.1f} MB（{label}）")
+        else:
+            self.pbar.setRange(0, 0)
+            self._stat(f"正在下载 v{ver} … {done / 1048576:.1f} MB（{label}）")
+
+    def _on_dl_done(self, res):
+        res = res or {}
+        if res.get("ok"):
+            self.state = "applying"
+            self.pbar.setRange(0, 100)
+            self.pbar.setValue(100)
+            self.pbar.show()
+            self.lbl_title.setText(f"正在安装 v{res.get('version', '')}…")
+            self.lbl_ver.setText("更新包已下载并通过 SHA-256 校验，正在准备替换程序文件并重启。")
+            self._stat("程序即将自动退出，几秒后以新版本重新打开，请勿断电。")
+            self.btn_go.hide()
+            self.btn_alt.hide()
+            self._apply(res)
+            return
+        if res.get("cancelled"):
+            self.state = "avail"
+            self.pbar.hide()
+            if self.forced:
+                self._stat("已取消下载。当前版本已停用，必须完成更新后才能继续使用。", error=True)
+            else:
+                self._stat("已取消下载。")
+            self._btn_alt(True, "稍后", True)
+            self._btn_primary(True, f"立即更新到 v{(self.info or {}).get('version', '')}" if self.forced else "立即更新", True)
+            return
+        self.state = "avail"
+        self.pbar.hide()
+        self._stat("更新失败：" + str(res.get("error") or "未知错误") +
+                   ("\n当前版本已停用，请重试，或点「退出程序」后到 Gitee / GitHub 的 Release 页面手动下载最新版。"
+                    if self.forced else ""), error=True)
+        self._btn_alt(True, "关闭", True)
+        self._btn_primary(True, "重试", True)
+
+    def _apply(self, res):
+        try:
+            launch_update_apply(res["stage"], res.get("version", ""), res["work"])
+        except Exception as e:
+            self.state = "avail"
+            self.pbar.hide()
+            self._stat("无法启动更新程序：" + str(e) +
+                       "\n可到 GitHub / Gitee 的 Release 页面手动下载最新版。", error=True)
+            self._btn_alt(True, "关闭", True)
+            self._btn_primary(True, "重试", True)
+            return
+        QTimer.singleShot(500, self._quit_for_update)
+
+    def _quit_for_update(self):
+        try:
+            par = self.parent()
+            if par is not None and hasattr(par, "logline"):
+                par.logline("正在应用软件更新并重启…")
+        except Exception:
+            pass
+        QApplication.quit()
+
+    # ---------- close handling
+    def _on_alt(self):
+        if self.state == "downloading" and self._dl_worker is not None:
+            self._dl_worker.cancel_update()
+            self.btn_alt.setEnabled(False)
+            self.btn_alt.setText("正在取消…")
+            return
+        if self.forced:
+            # 强制更新模式：只有「退出程序」能关掉窗口
+            self._allow_close = True
+        self.reject()
+
+    def reject(self):
+        if self.state == "downloading" and self._dl_worker is not None and self._dl_worker.isRunning():
+            self._on_alt()
+            return
+        if self.state == "applying":
+            return
+        if self.forced and not self._allow_close:
+            return
+        self._disconnect_workers()
+        super().reject()
 
 
 class DonateDialog(QDialog):
