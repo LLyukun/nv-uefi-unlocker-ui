@@ -35,6 +35,38 @@ try:
     p = M.firmware_probe()
     assert p["ok"] is True and p["kind"] == "uefi" and p["pe_type"] is None, p
 
+    # 1c) v1.3.10 回归：displayorder 首项是别名 {bootmgr}（Windows Boot Manager 不是 36 位 GUID）。
+    #     真实 bcdedit 输出里很常见（只装 Windows 的机器往往只有 displayorder {bootmgr}），
+    #     以前正则只认 GUID，会把它误判成“displayorder 为空 → uefi-no-order”。
+    REAL_FW = ("固件启动管理器\r\n---------------------\r\n标识符                  {fwbootmgr}\r\n"
+               "displayorder            {bootmgr}\r\n"
+               "                        {11111111-1111-1111-1111-111111111111}\r\n"
+               "timeout                 1\r\n")
+    M.reg_get = lambda sub, name: 2
+    M.bcd = lambda args, timeout=60: (0, REAL_FW)
+    p = M.firmware_probe()
+    assert p["ok"] is True and p["kind"] == "uefi" and p["order_count"] == 2, p
+    assert M.parse_fwbootmgr(REAL_FW)["order"] == ["{bootmgr}", "{11111111-1111-1111-1111-111111111111}"]
+    # 1d) 只有 {bootmgr} 一项也算正常 UEFI（displayorder 非空）
+    M.bcd = lambda args, timeout=60: (0, "固件启动管理器\r\n标识符 {fwbootmgr}\r\ndisplayorder {bootmgr}\r\n")
+    p = M.firmware_probe()
+    assert p["ok"] is True and p["kind"] == "uefi" and p["order_count"] == 1, p
+    # 1e) 混排（GUID → {bootmgr} → GUID）：不能在第一处别名截断，后面的 GUID 也必须读出来
+    MIXED = ("displayorder            {11111111-1111-1111-1111-111111111111}\r\n"
+             "                        {bootmgr}\r\n"
+             "                        {22222222-2222-2222-2222-222222222222}\r\n"
+             "bootsequence            {11111111-1111-1111-1111-111111111111}\r\n"
+             "timeout                 1\r\n")
+    pm = M.parse_fwbootmgr(MIXED)
+    assert pm["order"] == ["{11111111-1111-1111-1111-111111111111}", "{bootmgr}",
+                           "{22222222-2222-2222-2222-222222222222}"], pm
+    assert pm["bootsequence"] == "{11111111-1111-1111-1111-111111111111}", pm
+    # 1f) 真“空”仍要拦住：只有对象头、没有 displayorder 行 → uefi-no-order（见 3b）
+    # 1g) 只有 startindex 之类别的元素、没有 displayorder → 仍然不算（别把其它元素当 displayorder）
+    M.bcd = lambda args, timeout=60: (0, "固件启动管理器\r\n标识符 {fwbootmgr}\r\ntimeout 30\r\n")
+    p = M.firmware_probe()
+    assert p["ok"] is False and p["kind"] == "uefi-no-order" and p["order_count"] == 0, p
+
     # 2) 真 Legacy/BIOS：PEFirmwareType=1 且读不到 {fwbootmgr}
     M.reg_get = lambda sub, name: 1
     M.bcd = lambda args, timeout=60: (1, "拒绝访问。\n")
@@ -84,6 +116,37 @@ try:
     fo = M.fw_boot_order()
     assert fo["ok"] is False and "未解析到 displayorder" in fo["error"], fo
     assert "固件启动管理器" in fo["error"] and "固件启动管理器" in fo["raw"], fo
+
+    # 3e) fw_entries 认 {bootmgr} 别名 + 启动顺序含别名时位置/描述都要正确（v1.3.10 回归）
+    GID = "{11111111-1111-1111-1111-111111111111}"
+    FW_LIST = ("固件启动管理器\r\n---------------------\r\n标识符 {fwbootmgr}\r\ndisplayorder {bootmgr}\r\n\r\n"
+               "Windows 启动管理器\r\n--------------------\r\n标识符 {bootmgr}\r\n"
+               "path \\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI\r\ndescription Windows Boot Manager\r\n\r\n"
+               "固件应用程序(101fffff)\r\n-------------------------------\r\n"
+               "标识符 {22222222-2222-2222-2222-222222222222}\r\ndescription UEFI:CD/DVD Drive\r\n")
+    _ORD = {"txt": "固件启动管理器\r\n--------------------\r\n标识符 {fwbootmgr}\r\n"
+                   "displayorder {bootmgr}\r\n                        " + GID + "\r\n"}
+
+    def _bcd3(args, timeout=60):
+        if args[:2] == ["/enum", "firmware"]:
+            return 0, FW_LIST
+        return 0, _ORD["txt"]
+
+    M.bcd = _bcd3
+    ent = {str(g).lower(): d for g, d, _b in M.fw_entries()}
+    assert ent.get("{bootmgr}") == "Windows Boot Manager", ent
+    assert "{fwbootmgr}" not in ent, ent
+    fo = M.fw_boot_order("")
+    assert fo["ok"] is True and fo["first"] == "Windows Boot Manager", fo
+    assert [it["guid"] for it in fo["order"]] == ["{bootmgr}", GID], fo["order"]
+    # 首项是 {bootmgr}，刚写入的项排第二 → 兼容模式回读校验必须报“第 2 位”而不是误报找不到
+    ok, det = M.verify_legacy_head(GID)
+    assert ok is False and "第 2 位" in det, (ok, det)
+    # 置顶成功：GUID 第一、{bootmgr} 第二 → 校验通过
+    _ORD["txt"] = ("固件启动管理器\r\n--------------------\r\n标识符 {fwbootmgr}\r\n"
+                   "displayorder " + GID + "\r\n                        {bootmgr}\r\n")
+    ok, det = M.verify_legacy_head(GID)
+    assert ok is True and "第 1 位" in det, (ok, det)
 
     # 4) 注册表读不到 + bcdedit 失败：未知，给两边排查路径
     M.reg_get = lambda sub, name: None

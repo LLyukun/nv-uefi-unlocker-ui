@@ -440,3 +440,58 @@ finally:
      M.run_ps_file_stream, M.WORK_DIR, M.UNLOCKER_DIR, M.clean_stick_dir) = orig2
 
 print("ALL PARTITION TESTS PASSED")
+
+# 7) v1.3.10 回归：解锁器工作目录复制——inputs 下预解压源码树（超 MAX_PATH）不再导致 [WinError 3]
+_SRC_PY = open(os.path.join(ROOT, "app", "NvUnlockTool.py"), encoding="utf-8").read()
+assert "def _long_path(" in _SRC_PY and "def _rmtree_safe(" in _SRC_PY and "def _copy_unlocker_tree(" in _SRC_PY
+assert "_copy_unlocker_tree(UNLOCKER_DIR, build)" in _SRC_PY
+assert "shutil.copytree(UNLOCKER_DIR, build)" not in _SRC_PY
+assert "NVIDIA-kernel-module-source" in _SRC_PY  # 报错文案提示可删掉手工解压目录
+
+with tempfile.TemporaryDirectory() as td:
+    src = os.path.join(td, "NvUnlockTool-v1.3.8-win64", "NvUnlockTool", "nv-uefi-unlocker")
+    os.makedirs(os.path.join(src, "inputs"))
+    with open(os.path.join(src, "make-usbroot.ps1"), "w", encoding="utf-8") as f:
+        f.write("x")
+    for nm in ("NVIDIA-kernel-module-source-610.43.03.tar.xz", "gsp_rm_boot_dbg.bin", "extra.pkg.tar.zst"):
+        with open(os.path.join(src, "inputs", nm), "wb") as f:
+            f.write(b"x")
+    # 用户/工具预解压出的 NVIDIA 源码树（深路径）
+    _deep_root = os.path.join(M._long_path(os.path.join(src, "inputs", "NVIDIA-kernel-module-source-610.43.03")),
+                              "src", "libraries", "libspdm", "spdm_secured_message_lib")
+    os.makedirs(_deep_root, exist_ok=True)
+    with open(os.path.join(_deep_root, "spdm_secured_message_lib.a"), "wb") as f:
+        f.write(b"deep")
+    # 非 inputs 下的深层文件：仍必须能复制（长路径前缀生效）
+    _deep2 = os.path.join(M._long_path(os.path.join(src, "EFI")), *(["d" * 60] * 5))
+    os.makedirs(_deep2, exist_ok=True)
+    with open(os.path.join(_deep2, "deep.bin"), "wb") as f:
+        f.write(b"d2")
+    # 上次的 usbroot 输出目录不应被拷走
+    os.makedirs(os.path.join(src, "usbroot"))
+    with open(os.path.join(src, "usbroot", "tx.ini"), "w", encoding="utf-8") as f:
+        f.write("x")
+
+    # 目标根路径故意拉长（贴近 C:/ProgramData/NvUnlockTool/work/build）
+    dst = os.path.join(td, "w" * 120, "build")
+    M._copy_unlocker_tree(src, dst)
+    assert os.path.isfile(os.path.join(dst, "make-usbroot.ps1"))
+    assert os.path.isfile(os.path.join(dst, "inputs", "NVIDIA-kernel-module-source-610.43.03.tar.xz"))
+    assert os.path.isfile(os.path.join(dst, "inputs", "gsp_rm_boot_dbg.bin"))
+    assert os.path.isfile(os.path.join(dst, "inputs", "extra.pkg.tar.zst"))
+    assert not os.path.exists(os.path.join(dst, "inputs", "NVIDIA-kernel-module-source-610.43.03")), "预解压源码树必须跳过"
+    assert not os.path.exists(os.path.join(dst, "usbroot")), "旧 usbroot 必须跳过"
+    _got = []
+    for _dp, _dns, _fns in os.walk(M._long_path(dst)):
+        for _f in _fns:
+            _got.append(os.path.relpath(os.path.join(_dp, _f), M._long_path(dst)))
+    assert any(g.startswith("EFI") and g.endswith("deep.bin") for g in _got), "非 inputs 深层文件必须复制成功"
+
+    # 旧版本失败后残留的深层工作目录：_rmtree_safe 必须能清掉（否则重试会继续失败）
+    _stale = os.path.join(M._long_path(dst), "stale", "a" * 80, "b" * 80, "c" * 80)
+    os.makedirs(_stale, exist_ok=True)
+    with open(os.path.join(_stale, "x.txt"), "wb") as f:
+        f.write(b"s")
+    M._rmtree_safe(dst)
+    assert not os.path.exists(M._long_path(dst)), "超长残留目录必须清理干净"
+    M._rmtree_safe(src)  # 先清掉深路径源树，避免 tempfile 清理走 shutil.rmtree 在测试宿主上失败

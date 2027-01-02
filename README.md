@@ -2,7 +2,7 @@
 
 > **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.3.9-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.3.10-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -85,7 +85,7 @@
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.3.9-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。
+2. 下载 `NvUnlockTool-v1.3.10-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -224,7 +224,7 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 - `loader.log` 早于部署时间，说明部署后的那次重启并没有运行解锁器（按第一条处理）。
 - **v1.3.7 起还会判断 `loader.log` 是不是本次开机写的**：之前那次开机跑过解锁器、本次开机没跑（例如重启太快，开机约 15 秒后才执行的自检任务还没重新写好下一次 `BootNext`）会单独提示；刚部署还没重启时会提示「已部署，尚未重启」。
 - **固件不执行一次性 `BootNext`**：启动项与自检任务都正常、但部署后解锁器从未运行 → 提示一键改用**兼容模式**（把 `NVUEFI-Unlocker` 放回启动顺序第 1 位，每次开机先运行解锁器再进入 Windows；状态栏标注「兼容模式（一次性 BootNext 未生效，置顶启动）」）。点「开始开核 →」/「重新部署（修复启动项）」时自动切换并保持兼容模式，不会切回不生效的 `BootNext`。
-- **固件启动顺序读取失败（v1.3.9）**：`bcdedit /enum {fwbootmgr}` 返回成功但读不到 `displayorder` → 结论卡片直接写「固件启动顺序读取失败（未解析到 displayorder）」，指向第三方引导接管（rEFInd / OpenCore / Clover / GRUB）、主板锁定启动顺序（Boot Order Lock）、Fast Boot、BIOS 重置或固件变量异常，并提示点「导出诊断包」；不再一律归咎于 Secure Boot。部署前也会直接中止并给出上述排查步骤。
+- **固件启动顺序读取失败（v1.3.9）**：`bcdedit /enum {fwbootmgr}` 返回成功但读不到 `displayorder` → 结论卡片直接写「固件启动顺序读取失败（未解析到 displayorder）」，指向第三方引导接管（rEFInd / OpenCore / Clover / GRUB）、主板锁定启动顺序（Boot Order Lock）、Fast Boot、BIOS 重置或固件变量异常，并提示点「导出诊断包」；不再一律归咎于 Secure Boot。部署前也会直接中止并给出上述排查步骤。注：v1.3.10 修复了 `displayorder` 里 Windows Boot Manager 显示为别名 `{bootmgr}` 时被误判成「为空」的问题。
 - **只解锁了 SS / Quadro、TPC 没点亮**：`VERDICT=UNLOCKED` 但健康 TPC 仍关闭时，结论卡片会写「部分生效」，说明 `tpc_unlock` 阶段没在这张卡上生效，可重新部署重写载荷并把 `loader.log` 发给作者。
 
 > RTX 2050 Laptop（GA107）等机型实测：首次重启若未出现解锁器画面会显示未开核，重启出现 5 秒倒计时画面后即 `UNLOCKED`（8/10 TPC = 16/20 SM）。
@@ -392,6 +392,11 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.3.10**
+  - **修复 v1.3.9 误报「开核失败：displayorder 为空（uefi-no-order）」**：`bcdedit /enum {fwbootmgr}` 的 `displayorder` 里 Windows Boot Manager 常显示为别名 `{bootmgr}`（不是 36 位 GUID；只装 Windows 的机器常见只有 `displayorder {bootmgr}`）。v1.3.9 的 `parse_fwbootmgr` 只认 GUID，整行不匹配 → `order=[]` → 被误判为「displayorder 为空」并中止开核，而固件启动顺序其实完全正常。
+  - 修复：`parse_fwbootmgr` 同时识别 `{bootmgr}` 等 `{…}` 别名，别名与 GUID 混排或续行夹着别名时都会继续读完后续项；`fw_entries` 识别 `/enum firmware` 里的 `{bootmgr}` 项以取得描述（Windows Boot Manager）；`fw_boot_order` 的 `first` / `order` / `our_pos` 与 `verify_legacy_head` 的置顶回读校验按含别名的完整列表计算。真正的空 `displayorder`（第三方引导接管 / 主板锁定启动顺序等）仍按 v1.3.9 的提示中止。
+  - `tests/test_uefi.py` 新增 `{bootmgr}` 首项、仅别名一项、别名与 GUID 混排、`fw_entries` 描述映射、含别名的置顶回读位置用例。
+  - **修复「准备解锁器工作目录失败（`[WinError 3]` 系统找不到指定的路径）」**：`nv-uefi-unlocker\inputs` 下若存在预解压出的 `NVIDIA-kernel-module-source-…` 源码树（层级极深），旧版整目录 `copytree` 会在超过 260 字符处失败。现在 `_copy_unlocker_tree` 对 `inputs` 只复制文件、跳过子目录与旧的 `usbroot`（`make-usbroot.ps1` 只从 `.tar.xz` 自行解包）；源/目标复制与旧工作目录清理（`_rmtree_safe`）均带 `\\?\` 长路径前缀，非 `inputs` 的深路径文件也能正常复制，上次失败残留的深层 `work\build` 也能清干净。测试见 `tests/test_partition.py` 第 7 节。
 - **v1.3.9**
   - **固件启动顺序校验（不再假成功）**：`firmware_probe` 不再只看输出里出现 `{fwbootmgr}` 字样，必须真正解析出非空 `displayorder` 才放行部署；读不到时分类为 `uefi-no-order`，部署前直接中止并说明原因与排查步骤（第三方引导接管 / 主板锁定启动顺序 / Fast Boot / BIOS 重置 / 安全软件拦截），不再静默降级成兼容模式后报告“部署完成”。
   - **兼容模式（置顶）回读校验**：`/addfirst` 后回读 `{fwbootmgr}`（`verify_legacy_head`），必须确认 `NVUEFI-Unlocker` 真在第 1 位；读不到、找不到或被其它启动项顶到后面都中止部署并给出处理步骤；一次性触发路径回读失败也会在日志明确告警。

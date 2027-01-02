@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.3.9"
+APP_VER = "1.3.10"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -2669,7 +2669,11 @@ def fw_entries():
         return []
     res = []
     for block in re.split(r"\r?\n\s*\r?\n", out):
-        m = re.search(r"(\{[0-9a-fA-F-]{36}\})", block)
+        # /enum firmware 里 Windows Boot Manager 的标识符常显示为别名 {bootmgr}（而非 GUID），
+        # 不认它的话 fw_boot_order 拿不到它的描述（启动顺序首项会变成空描述）。
+        m = re.search(r"(?:identifier|标识符)\s+(\{[0-9a-fA-F-]{36}\}|\{bootmgr\})(?![0-9a-fA-F-])", block, re.I)
+        if not m:
+            m = re.search(r"(\{[0-9a-fA-F-]{36}\})", block)
         if not m:
             continue
         dm = re.search(r"description\s+(.+)", block)
@@ -2736,24 +2740,30 @@ def rearm_cmd_text(guid: str) -> str:
 
 
 def parse_fwbootmgr(text: str) -> dict:
-    """解析 bcdedit /enum {fwbootmgr}：displayorder 列表 + 一次性 bootsequence(BootNext)。"""
-    lines = (text or "").replace("\r\n", "\n").split("\n")
+    """解析 bcdedit /enum {fwbootmgr}：displayorder 列表 + 一次性 bootsequence(BootNext)。
+
+    注意：displayorder 里的 Windows Boot Manager 常常直接显示为别名 ``{bootmgr}``（不是 36 位
+    GUID），例如 ``displayorder {bootmgr}`` 后面再跟若干 GUID 续行；续行里也可能夹杂 ``{bootmgr}``。
+    必须把 ``{bootmgr}`` 等别名也当作启动顺序项（并继续读完后续续行），否则只装了 Windows 的
+    机器会被误判成“displayorder 为空”。
+    """
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     order = []
     bootseq = ""
     i = 0
     while i < len(lines):
-        m = re.match(r"^\s*displayorder\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[i], re.I)
+        m = re.match(r"^\s*displayorder\s+(\{[^{}\s]+\})\s*$", lines[i], re.I)
         if m:
             order.append(m.group(1).lower())
             i += 1
             while i < len(lines):
-                m2 = re.match(r"^\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[i])
+                m2 = re.match(r"^\s+(\{[^{}\s]+\})\s*$", lines[i])
                 if not m2:
                     break
                 order.append(m2.group(1).lower())
                 i += 1
             continue
-        mb = re.match(r"^\s*bootsequence\s+(\{[0-9a-fA-F-]{36}\})\s*$", lines[i], re.I)
+        mb = re.match(r"^\s*bootsequence\s+(\{[^{}\s]+\})\s*$", lines[i], re.I)
         if mb:
             bootseq = mb.group(1).lower()
         i += 1
@@ -2973,6 +2983,95 @@ class CheckWorker(QThread):
             self.sig_err.emit(str(e))
 
 
+def _long_path(p) -> str:
+    """Windows 长路径（>260）绕过 MAX_PATH：给绝对路径加 \\\\?\\ 前缀（UNC 用 \\\\?\\UNC\\）。"""
+    s = str(p)
+    if os.name != "nt":
+        return s
+    try:
+        s = os.path.abspath(s)
+    except Exception:
+        return s
+    if s.startswith("\\\\?\\") or s.startswith("\\\\.\\"):
+        return s
+    if s.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + s.lstrip("\\")
+    return "\\\\?\\" + s
+
+
+def _strip_long(p) -> str:
+    """去掉 _long_path 前缀并规范化，便于比较路径。"""
+    s = str(p)
+    if s.startswith("\\\\?\\UNC\\"):
+        s = "\\\\" + s[8:]
+    elif s.startswith("\\\\?\\"):
+        s = s[4:]
+    return os.path.normcase(os.path.abspath(s))
+
+
+def _rmtree_safe(p):
+    """删除目录（失败不抛）：带长路径前缀递归删除，能清掉旧版本残留的深层目录（如预解压的源码树）。"""
+    def _del(path):
+        try:
+            with os.scandir(path) as it:
+                entries = list(it)
+        except OSError:
+            entries = []
+        for e in entries:
+            sub = os.path.join(path, e.name)
+            try:
+                is_dir = e.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                _del(sub)
+            else:
+                try:
+                    os.unlink(sub)
+                except OSError:
+                    pass
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+
+    try:
+        _del(_long_path(p))
+    except Exception:
+        pass
+
+
+def _copy_unlocker_tree(src, dst):
+    """复制 nv-uefi-unlocker 到工作目录（供 make-usbroot.ps1 运行）。
+
+    两类现场坑必须绕开：
+      1. nv-uefi-unlocker\\inputs 下若出现子目录（用户/工具预解压出的
+         NVIDIA-kernel-module-source-… 源码树，数百 MB、目录层级极深），整个 copytree 会在
+         MAX_PATH(260) 处报 [WinError 3]；而 make-usbroot.ps1 只从 inputs 里的压缩包文件
+         自行解包，根本不需要预解压树 → inputs 下只复制文件，跳过子目录；
+      2. 程序自身所在路径或清理旧工作目录时也可能超长 → 源/目标与删除都带 \\\\?\\ 前缀。
+    同时跳过旧的 usbroot 输出目录（避免把上次载荷一起拷进工作目录）。"""
+    src_l, dst_l = _long_path(src), _long_path(dst)
+    inputs_key = _strip_long(Path(src) / "inputs")
+
+    def _ignore(d, names):
+        ign = []
+        d_key = _strip_long(d)
+        for n in names:
+            if n.lower() == "usbroot":
+                ign.append(n)
+                continue
+            if d_key == inputs_key:
+                try:
+                    if os.path.isdir(os.path.join(d, n)):
+                        ign.append(n)
+                except OSError:
+                    pass
+        return ign
+
+    shutil.copytree(src_l, dst_l, ignore=_ignore)
+
+
 def clean_stick_dir(dst: Path) -> int:
     """清理 NVUEFI 卷根下本工具自己的旧载荷/残留：EFI 目录 + 已知载荷与配置文件名。
 
@@ -3144,17 +3243,19 @@ class DeployWorker(QThread):
         self.log("▶ [2/5] 调用 nv-uefi-unlocker/make-usbroot.ps1 生成解锁载荷（从本机驱动提取固件，约 20~60 秒）...")
         build = WORK_DIR / "build"
         if build.exists():
-            shutil.rmtree(build, ignore_errors=True)
+            _rmtree_safe(build)
         try:
-            shutil.copytree(UNLOCKER_DIR, build)
+            _copy_unlocker_tree(UNLOCKER_DIR, build)
         except OSError as e:
             raise RuntimeError(
                 "准备解锁器工作目录失败（复制 nv-uefi-unlocker 到 " + str(build) + "）：" + str(e) + "\n"
-                "请确认程序目录下的 nv-uefi-unlocker 文件夹完整（含 make-usbroot.ps1 与 inputs），且系统盘有约 300 MB 空闲后重试。")
+                "请确认程序目录下的 nv-uefi-unlocker 文件夹完整（含 make-usbroot.ps1 与 inputs），且系统盘有约 300 MB 空闲后重试。\n"
+                "若 inputs 里有手工解压出的 NVIDIA-kernel-module-source-… 文件夹，可以删掉它（程序只用 .tar.xz 压缩包，会自动跳过该文件夹），"
+                "或确认工作目录 C:\\ProgramData\\NvUnlockTool\\work\\build 未被其它程序占用后重试。")
         for junk in ("usbroot",):
             jp = build / junk
             if jp.exists():
-                shutil.rmtree(jp, ignore_errors=True)
+                _rmtree_safe(jp)
         # 始终生成全家族载荷（tu10x + tu11x + ga102 + ad102）：同一 NVUEFI 分区可在
         # GTX 16 / RTX 20 / 30 / 40 任意一张卡上使用，loader 按卡的家族自动选择资产。
         self.log("    -Family all：生成 GTX 16 / RTX 20 / RTX 30 / RTX 40 全家族载荷（loader 按显卡家族自动选择）")

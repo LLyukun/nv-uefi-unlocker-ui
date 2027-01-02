@@ -1,5 +1,5 @@
 ============================================================
-  NV 开核工具 (NvUnlockTool) v1.3.9  使用说明
+  NV 开核工具 (NvUnlockTool) v1.3.10  使用说明
 ============================================================
 
 一、这是什么
@@ -256,6 +256,8 @@
             锁定启动顺序（Boot Order Lock）、Fast Boot、BIOS 重置或固件变量异常。v1.3.9 起
             部署前会直接中止并说明原因（不再静默降级并把“部署完成”假报给你）；重启后仍显示
             可开核时，结论卡片与日志也会直接指向这一原因，不再一律归咎于 Secure Boot。
+            （v1.3.10 修复：displayorder 里的 Windows Boot Manager 常显示为别名 {bootmgr}，
+            旧解析只认 GUID 会把它误判成“为空”；现在 {bootmgr} 会正常算作启动顺序项。）
             处理：进 BIOS 把 Windows Boot Manager 设为第一启动项、关闭 CSM / Fast Boot /
             启动顺序锁定，移除不需要的第三方引导；并点运行日志上方“导出诊断包”把 zip 发给作者；
           – 兼容模式（置顶）回读校验失败（v1.3.9 新增）：置顶写入后会回读 {fwbootmgr}，必须确认
@@ -375,6 +377,24 @@
 
 十、更新记录
 ------------------------------------------------------------
+  v1.3.10：修复 v1.3.9 误报“开核失败：displayorder 为空”：
+          · 根因：bcdedit /enum {fwbootmgr} 的 displayorder 里，Windows Boot Manager 常常
+            显示为别名 {bootmgr} 而不是 36 位 GUID（只装 Windows 的机器常见只有
+            “displayorder {bootmgr}”）；v1.3.9 的解析只认 GUID，整行不匹配 → 被误判成
+            “displayorder 为空（uefi-no-order）”而中止开核，固件其实完全正常；
+          · v1.3.10 起解析同时识别 {bootmgr} 别名，且别名与 GUID 混排、续行中间夹着别名时
+            都会继续读完后续项；/enum firmware 的 {bootmgr} 项也能取到描述（Windows Boot
+            Manager），启动顺序位置与兼容模式置顶回读校验按含别名的完整列表计算；
+          · 真正的 displayorder 为空（第三方引导接管 / 主板锁定启动顺序等）仍按 v1.3.9 的
+            提示中止并给出排查步骤；
+          · tests/test_uefi.py 新增 {bootmgr} 首项、仅别名一项、别名与 GUID 混排、描述映射与
+            置顶回读位置用例；
+          · 修复“准备解锁器工作目录失败（[WinError 3] 系统找不到指定的路径）”：当
+            nv-uefi-unlocker\inputs 下有预解压出的 NVIDIA-kernel-module-source-… 源码树时，
+            旧版整目录复制会在超过 260 字符的路径处失败；v1.3.10 起 inputs 只复制文件
+            （跳过子目录，make-usbroot.ps1 自己会从 .tar.xz 解包），复制与旧工作目录清理
+            都改用长路径前缀（\\?\），上次失败残留的深层目录也能清干净；旧版遇到此报错可
+            删掉 inputs 下手动解压的 NVIDIA 源码文件夹，或直接换用 v1.3.10。
   v1.3.9：排查增强（针对“开核重启后仍显示可以开核”）+ 矩阵 OFF 标注统一：
           · 固件启动顺序校验：固件探测不再只看输出里出现 {fwbootmgr} 字样，必须真正解析出
             非空 displayorder 才放行部署；读不到时部署前直接中止并给出排查步骤（第三方引导
