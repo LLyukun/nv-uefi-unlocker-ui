@@ -2,7 +2,7 @@
 
 > **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.4.0-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.4.1-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -34,7 +34,8 @@
 - **一键还原 / 回退**：删除固件启动项与开机自检任务、恢复显卡驱动注册表、清理解锁器文件，可同时删除 `NVUEFI` 分区并把空间还给原分区。
 - **性能定位横幅**：按当前激活的 SM / CUDA 数在同架构参考卡中线性换算（Turing 每 SM 64 CUDA，Ampere / Ada 每 SM 128 CUDA），显示「目前显卡性能约等于 **RTX 3070 · 100% 状态**」，并给满血度、出厂收益对比与开核后的预计定位。
 - **可视化与可追溯**：核心矩阵、解锁判定、驱动模式（GSP / Legacy / 驱动默认）、金丝雀状态、ReBAR、RTD3、流水线校验、GPU 实时状态一目了然；支持**复制报告**、**导出完整诊断报告**（含原始 ssdiag 输出）与**一键导出诊断包**（zip：报告 + 原始 `bcdedit` 输出 + 部署记录 + 磁盘卷 + `loader.log`）。
-- **软件内更新（v1.4.0）**：启动后自动静默检查新版本，右下角「检查更新」一键下载（Gitee 优先、GitHub 备用）→ 校验 SHA-256 → 解压覆盖 → 自动重启到新版本，不再需要手动下载 zip。最新 Release 说明写明 `最低支持版本` / `弃用版本` 时，旧版启动后会变红 `⛔ 已停用` 并强制更新（不能关闭继续用旧版）。
+- **软件内更新（v1.4.0）**：启动后自动静默检查新版本，右侧「关注作者」卡片里的「检查更新」一键下载（Gitee 优先、GitHub 备用）→ 校验 SHA-256 → 解压覆盖 → 自动重启到新版本，不再需要手动下载 zip。最新 Release 说明写明 `最低支持版本` / `弃用版本` 时，旧版启动后会变红 `⛔ 已停用` 并强制更新（不能关闭继续用旧版）。
+- **作者与关注（v1.4.1）**：标题旁「作者 LLyukun」徽章、任务栏标题 / 诊断报告 / 打赏弹窗均显示作者；主窗口右侧常驻「关注作者 LLyukun」卡片：抖音号二维码直接贴出（无需点击）、GitHub / Gitee 主页按钮、`联系作者`（弹出作者微信二维码）、`检查更新` 与高亮金色 `♥ 打赏作者` 按钮。
 - **界面友好**：PySide6 深色主题、自适应窗口、无滚动条（最大 12 行 GPC 矩阵也自动压缩行高适配 1080p）、应用图标、日志可折叠；只用替换目录里的 `nv-uefi-unlocker` 文件夹即可跟进上游更新。
 
 ## 🧩 各系列能解锁什么
@@ -61,8 +62,11 @@
 | 一键还原 | 删除启动项与开机自检任务、清除一次性 `BootNext`、恢复注册表（按 `state.json` 备份的原值）、清理文件；可选删除分区并回收空间 |
 | 启动模式 | 窗口右上角小徽章直接显示本机启动模式：`UEFI` / `Legacy（传统）` / `UEFI（启动顺序不可读）` / `UEFI（固件读取失败）` / `未知`；悬停看探测详情与处理建议，运行日志与诊断报告同步记录 |
 | 诊断报告 | 复制到剪贴板 / 导出到桌面 `NvUnlockTool_report_*.txt`（含原始输出，UTF-8 BOM）；「导出诊断包」生成 `NvUnlockTool_diag_*.zip`（报告、原始 `bcdedit` 输出、`state.json`、计划任务、主板/BIOS、磁盘卷、NVUEFI 文件清单与 `loader.log`） |
-| 软件内更新 | 右下角「检查更新」按钮（启动后自动静默检查一次，发现新版本时变蓝显示 `↑ 发现新版 v1.x.y`）；弹窗看更新说明 → 一键下载（Gitee 优先、GitHub 备用）→ 校验 SHA-256 → 解压 → 自动退出并由后台脚本覆盖程序目录、重启新版本；可取消下载；`NVTOOL_NO_UPDATE_CHECK=1` 可关闭自动检查 |
-| 打赏作者 | 窗口右下角醒目的金色圆角按钮 `♥ 打赏作者`（悬停提亮），点开是作者微信收款码小弹窗（金额随意、完全自愿，不影响任何功能） |
+| 软件内更新 | 右侧「关注作者」卡片里的「检查更新」按钮（启动后自动静默检查一次，发现新版本时变蓝显示 `↑ 发现新版 v1.x.y`）；弹窗看更新说明 → 一键下载（Gitee 优先、GitHub 备用）→ 校验 SHA-256 → 解压 → 自动退出并由后台脚本覆盖程序目录、重启新版本；可取消下载；`NVTOOL_NO_UPDATE_CHECK=1` 可关闭自动检查 |
+| 作者信息 | 窗口左上角标题旁蓝色徽章 `作者 LLyukun`；任务栏标题 `NV 开核工具 v1.4.1 · 作者 LLyukun`、诊断报告与诊断包抬头、打赏弹窗均显示作者 |
+| 关注作者 | 右侧常驻「关注作者 LLyukun」卡片：抖音号二维码直接展示（抖音号：LLyukun，扫码关注，无需点击）；`GitHub 主页` / `Gitee 主页` 按钮用默认浏览器打开作者主页 |
+| 联系作者 | 右侧卡片青蓝色 `联系作者` 按钮：点开弹出作者微信二维码弹窗（`assets/wechat_qr.png` 随 exe 打包），扫码添加作者微信 |
+| 打赏作者 | 右侧卡片底部高亮金色按钮 `♥ 打赏作者`（亮黄→橙渐变、14px 粗体、浅黄描边，悬停提亮），点开是作者微信收款码小弹窗（金额随意、完全自愿，不影响任何功能） |
 | 状态留存 | `C:\ProgramData\NvUnlockTool\state.json` 保存原注册表值与分区信息，重复部署不丢原值 |
 
 ## 💡 免 U 盘是怎么做到的
@@ -87,7 +91,7 @@
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.4.0-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。从 **v1.4.0** 起支持**软件内更新**：以后作者发布新版本，直接在软件右下角点「检查更新」更新即可（v1.3.10 及更早版本没有此功能，需手动下载一次 v1.4.0）。
+2. 下载 `NvUnlockTool-v1.4.1-win64.zip`（约 67 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。从 **v1.4.0** 起支持**软件内更新**：以后作者发布新版本，直接在软件右侧卡片点「检查更新」更新即可（v1.3.10 及更早版本没有此功能，需手动下载一次 v1.4.0 或更新版本）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -99,7 +103,7 @@
    ```
 4. 双击 `NvUnlockTool.exe`，UAC 选「是」。程序无数字签名，若出现 SmartScreen 提示，选择「更多信息 → 仍要运行」。
 
-> 可更新性：程序本体的新版本从 v1.4.0 起支持**软件内更新**（右下角「检查更新」，启动后自动静默检查一次）；上游 `nv-uefi-unlocker` 有更新时，也可把它解压覆盖到 `NvUnlockTool\nv-uefi-unlocker\`，无需等待本 UI 重新打包（除非 UI 本身更新）。
+> 可更新性：程序本体的新版本从 v1.4.0 起支持**软件内更新**（右侧卡片「检查更新」，启动后自动静默检查一次）；上游 `nv-uefi-unlocker` 有更新时，也可把它解压覆盖到 `NvUnlockTool\nv-uefi-unlocker\`，无需等待本 UI 重新打包（除非 UI 本身更新）。
 
 ## 🚀 使用步骤
 
@@ -309,7 +313,7 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 <details>
 <summary><b>18. 软件内更新怎么用？（v1.4.0 起）</b></summary>
 
-点右下角「检查更新」（启动后也会自动静默检查一次，发现新版会变成蓝色 `↑ 发现新版 v1.x.y`）→ 弹窗看版本与更新说明 → 点「立即更新」：下载更新包（约 64 MB，Gitee 优先、失败自动切 GitHub 备用源）→ 校验 SHA-256（不符拒装）→ 解压到临时目录 → 程序自动退出，后台脚本等进程退出后 `robocopy` 覆盖程序目录并重新启动新版本（约 10 秒）。更新只覆盖 `NvUnlockTool.exe`、`使用说明.txt`、`nv-uefi-unlocker\`，不删除程序目录里其它文件，也不动开核部署、`state.json` 与报告；过程记录在 `C:\ProgramData\NvUnlockTool\update.log`。正在检查核心 / 开核 / 还原时不能开始更新；下载中可取消。想关闭启动自动检查：设环境变量 `NVTOOL_NO_UPDATE_CHECK=1`。**v1.3.10 及更早版本没有此功能，需手动下载一次 v1.4.0**，之后作者发布新版本即可在软件内直接更新。
+点右侧「关注作者」卡片里的「检查更新」（启动后也会自动静默检查一次，发现新版会变成蓝色 `↑ 发现新版 v1.x.y`）→ 弹窗看版本与更新说明 → 点「立即更新」：下载更新包（约 64 MB，Gitee 优先、失败自动切 GitHub 备用源）→ 校验 SHA-256（不符拒装）→ 解压到临时目录 → 程序自动退出，后台脚本等进程退出后 `robocopy` 覆盖程序目录并重新启动新版本（约 10 秒）。更新只覆盖 `NvUnlockTool.exe`、`使用说明.txt`、`nv-uefi-unlocker\`，不删除程序目录里其它文件，也不动开核部署、`state.json` 与报告；过程记录在 `C:\ProgramData\NvUnlockTool\update.log`。正在检查核心 / 开核 / 还原时不能开始更新；下载中可取消。想关闭启动自动检查：设环境变量 `NVTOOL_NO_UPDATE_CHECK=1`。**v1.3.10 及更早版本没有此功能，需手动下载一次 v1.4.0 或更新版本**，之后作者发布新版本即可在软件内直接更新。
 
 发布约定（作者）：Release 附件名须为 `NvUnlockTool-v{版本}-win64.zip`（zip 顶层目录 `NvUnlockTool\`），且 Release 说明正文必须包含 `SHA-256：<64 位十六进制>`——软件内更新靠它校验并展示（GitHub 附件自带的 `digest` 仅作补充）。
 
@@ -385,13 +389,17 @@ nv-uefi-unlocker-ui/
 ├─ app/
 │  ├─ NvUnlockTool.py        # 主程序（单文件 PySide6 GUI + 查核/部署/还原逻辑，多家族解析）
 │  └─ assets/
-│     └─ icon.ico            # 应用图标（多尺寸，打包进 exe）
+│     ├─ icon.ico            # 应用图标（多尺寸，打包进 exe）
+│     ├─ donate_qr.png       # 打赏收款码（打赏弹窗）
+│     ├─ douyin_qr.png       # 抖音号二维码（右侧「关注作者」卡片直接展示）
+│     └─ wechat_qr.png       # 作者微信二维码（「联系作者」弹窗）
 ├─ docs/
 │  ├─ screenshot.png         # 界面预览（README 用）
 │  ├─ icon.png               # 图标源图
 │  └─ 使用说明.txt           # 随 Release 包分发的详细使用说明
 ├─ tests/
 │  ├─ families.py            # 合成各家族 ssdiag 样例（GTX 16 / RTX 20 / 30 / 40）
+│  ├─ test_author.py         # 作者信息 / 关注作者侧栏（抖音二维码、主页按钮）/ 联系作者弹窗测试
 │  ├─ test_families.py       # 多家族解析 / 结论 / 性能定位 / OFF 三态标注 / 部署参数测试
 │  ├─ test_diag.py           # 开机解锁诊断测试（loader.log / 固件启动顺序 / 提示文案）
 │  ├─ test_bootnext.py       # 一次性触发测试（BootNext 脚本 / {fwbootmgr} 解析 / 自检任务 / 旧部署判定）
@@ -400,7 +408,7 @@ nv-uefi-unlocker-ui/
 │  ├─ test_uefi.py           # 固件启动环境探测（UEFI/启动顺序不可读/Legacy/读取失败/未知）与启动模式徽章测试
 │  ├─ test_diag_bundle.py    # 排查增强（置顶回读校验 / 提示文案 / 导出诊断包 zip / 界面导出方法）
 │  ├─ test_update.py         # 软件内更新（版本比较 / Release 解析 / 双平台回退 / 本地 HTTP 下载+SHA-256+解压 / 应用脚本 / 弹窗状态机）
-│  ├─ preview_families.py / preview_donate.py / preview_update.py  # 离屏界面预览（多家族场景 / 打赏弹窗 / 更新弹窗，输出到 tests/）
+│  ├─ preview_families.py / preview_donate.py / preview_contact.py / preview_update.py  # 离屏界面预览（多家族场景 / 打赏弹窗 / 联系作者弹窗 / 更新弹窗，输出到 tests/）
 │  └─ test_parse.py          # 真实 ssdiag 输出回归（缺少样例文件时跳过）
 ├─ LICENSE                   # GPL-2.0
 ├─ README.md
@@ -410,6 +418,15 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.4.1**
+  - **作者信息**：主窗口左上角标题「NV 开核工具」右侧新增蓝色徽章 `作者 LLyukun`（悬停提示作者与 GitHub / Gitee 账号）；窗口标题栏 `NV 开核工具 v1.4.1 · 作者 LLyukun`；诊断报告与诊断包抬头新增 `· 作者 LLyukun`；打赏弹窗「感谢支持」下方新增 `作者：LLyukun`。
+  - **右侧常驻「关注作者 LLyukun」卡片**（不遮挡主内容、不增加窗口高度，15 个界面场景仍 `RESULT: OK`，最紧的 RTX 4090 仍 1280×1039）：
+    - 抖音号二维码直接贴出（`assets/douyin_qr.png`，由作者提供的抖音二维码裁成 552×552 圆角透明），标注 `抖音号：LLyukun` 与扫码提示，**无需先点按钮**；
+    - `GitHub 主页` / `Gitee 主页` 按钮：默认浏览器打开 `https://github.com/LLyukun`、`https://gitee.com/LLyukun`（打不开时弹窗给出可复制地址）；
+    - `联系作者` 按钮（青蓝渐变）：点击弹出「联系作者」微信二维码弹窗（`assets/wechat_qr.png`，由作者提供的微信二维码裁出 642×642 圆角白底），可扫码添加作者微信；
+    - `检查更新` 按钮从页脚移入卡片（启动自动检查、发现新版变蓝、强制停用变红的逻辑与 v1.4.0 完全一致）；
+    - `♥ 打赏作者` 按钮从页脚移到卡片底部并改为更大更亮的高亮样式（亮黄→橙渐变、14px 粗体、浅黄描边、悬停提亮）；页脚只保留提示文字。
+  - 新增素材 `app/assets/douyin_qr.png`、`app/assets/wechat_qr.png` 并随 exe 打包；新增 `tests/test_author.py`、`tests/preview_contact.py`；纯界面与素材改动，开核 / 还原 / 软件内更新逻辑与 v1.4.0 完全相同。
 - **v1.4.0**
   - **新增软件内更新**：右下角新增「检查更新」按钮（金色打赏按钮左侧，同一行、不撑高窗口）；启动约 1.2 秒后自动静默检查一次新版本，发现新版时按钮变为蓝色渐变 `↑ 发现新版 v1.x.y` 并在运行日志提示；点击打开「软件更新」弹窗。
   - **检查更新**：Gitee API `releases/latest` 优先（国内直连快），失败自动回退 GitHub API；按数字比较版本号（`1.4.0 > 1.3.10`，不按字符串）；解析 Release 说明里的 `SHA-256`（GitHub 附件 `digest` 兜底）、win64 附件名与大小；无 SHA-256 的发布信息拒绝自动安装并提示手动下载。

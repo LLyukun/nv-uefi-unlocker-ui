@@ -22,6 +22,7 @@ import traceback
 import zipfile
 import hashlib
 import tempfile
+import webbrowser
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -37,7 +38,11 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.4.0"
+APP_VER = "1.4.1"
+APP_AUTHOR = "LLyukun"
+AUTHOR_GITHUB_URL = f"https://github.com/{APP_AUTHOR}"
+AUTHOR_GITEE_URL = f"https://gitee.com/{APP_AUTHOR}"
+AUTHOR_DOUYIN_ID = "LLyukun"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -3232,6 +3237,34 @@ def load_donate_qr() -> QPixmap:
     return QPixmap()
 
 
+def load_douyin_qr() -> QPixmap:
+    """读取随程序分发的抖音号二维码图片（assets/douyin_qr.png，已裁成正方形圆角）。"""
+    for rel in ("assets/douyin_qr.png", "douyin_qr.png"):
+        p = resource_path(rel)
+        try:
+            if p.is_file():
+                pm = QPixmap(str(p))
+                if not pm.isNull():
+                    return pm
+        except Exception:
+            pass
+    return QPixmap()
+
+
+def load_wechat_qr() -> QPixmap:
+    """读取随程序分发的作者微信二维码图片（assets/wechat_qr.png，已裁成圆角白底）。"""
+    for rel in ("assets/wechat_qr.png", "wechat_qr.png"):
+        p = resource_path(rel)
+        try:
+            if p.is_file():
+                pm = QPixmap(str(p))
+                if not pm.isNull():
+                    return pm
+        except Exception:
+            pass
+    return QPixmap()
+
+
 def fw_entries():
     rc, out = bcd(["/enum", "firmware"])
     if rc != 0:
@@ -4320,24 +4353,35 @@ QPushButton#danger:hover { background: #2a1315; }
 QPushButton#danger:disabled { color: #5d4a4a; border-color: #3a2222; }
 QPushButton#mini { background: transparent; color: #93c5fd; border: 1px solid #2a3b59; border-radius: 6px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
 QPushButton#mini:hover { background: #1c2c47; }
-QPushButton#donate { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #f59e0b, stop:1 #fb923c); color: #1a1205; border: 1px solid #fcd34d; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 800; }
-QPushButton#donate:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #fbbf24, stop:1 #fdba74); border-color: #fef3c7; }
-QPushButton#donate:pressed { background: #d97706; }
-QPushButton#update { background: #16233a; color: #93c5fd; border: 1px solid #2a3b59; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 700; }
+QPushButton#donate { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #fde047, stop:0.45 #f59e0b, stop:1 #fb923c); color: #1a1205; border: 2px solid #fef08a; border-radius: 11px; padding: 9px 12px; font-size: 14px; font-weight: 900; }
+QPushButton#donate:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #fef9c3, stop:0.45 #fbbf24, stop:1 #fdba74); border-color: #ffffff; }
+QPushButton#donate:pressed { background: #d97706; border-color: #fcd34d; }
+QPushButton#update { background: #16233a; color: #93c5fd; border: 1px solid #2a3b59; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; }
 QPushButton#update:hover { background: #1c2c47; border-color: #3b82f6; color: #bfdbfe; }
 QPushButton#update:pressed { background: #12203a; }
-QPushButton#updateHot { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #2563eb); color: #ffffff; border: 1px solid #93c5fd; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 800; }
+QPushButton#updateHot { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #2563eb); color: #ffffff; border: 1px solid #93c5fd; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 800; }
 QPushButton#updateHot:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #60a5fa, stop:1 #3b82f6); border-color: #bfdbfe; }
 QPushButton#updateHot:pressed { background: #1d4ed8; }
-QPushButton#updateBan { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #dc2626, stop:1 #b91c1c); color: #ffffff; border: 1px solid #fca5a5; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 800; }
+QPushButton#updateBan { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #dc2626, stop:1 #b91c1c); color: #ffffff; border: 1px solid #fca5a5; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 800; }
 QPushButton#updateBan:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ef4444, stop:1 #dc2626); border-color: #fecaca; }
 QPushButton#updateBan:pressed { background: #991b1b; }
+QPushButton#contact { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0e7490, stop:1 #0284c7); color: #ffffff; border: 1px solid #67e8f9; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 700; }
+QPushButton#contact:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0891b2, stop:1 #0ea5e9); border-color: #cffafe; }
+QPushButton#contact:pressed { background: #155e75; }
 QLabel#bootmode { border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
 QPlainTextEdit#log { background: #070d18; color: #9fb3cc; border: 1px solid #1b2a42; border-radius: 10px; font-family: Consolas, "Courier New", monospace; font-size: 12px; padding: 5px; }
 QProgressBar#busy { background: #101c31; border: none; border-radius: 2px; }
 QProgressBar#busy::chunk { background: #3b82f6; border-radius: 2px; }
 QScrollBar:vertical { background: #0b1220; width: 8px; border-radius: 4px; }
 QScrollBar::handle:vertical { background: #2b3d5c; border-radius: 4px; min-height: 24px; }
+QFrame#authorcard { background: #111c30; border: 1px solid #1e2d47; border-radius: 12px; }
+QLabel#atitle { color: #f8fafc; font-size: 15px; font-weight: 700; }
+QLabel#acap { color: #8aa0bd; font-size: 11px; font-weight: 700; letter-spacing: 1px; }
+QLabel#asub { color: #8296b4; font-size: 11px; }
+QLabel#dyid { color: #f1f5f9; font-size: 13px; font-weight: 700; }
+QPushButton#linkbtn { background: #16233a; color: #bfdbfe; border: 1px solid #2a3b59; border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 600; }
+QPushButton#linkbtn:hover { background: #1c2c47; border-color: #3b82f6; color: #ffffff; }
+QPushButton#linkbtn:pressed { background: #12203a; }
 """
 
 CELL_STYLES = {
@@ -4415,7 +4459,7 @@ CONCL_COLORS = {
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} v{APP_VER}")
+        self.setWindowTitle(f"{APP_NAME} v{APP_VER} · 作者 {APP_AUTHOR}")
         try:
             _ic = load_icon()
             if not _ic.isNull():
@@ -4510,8 +4554,19 @@ class MainWindow(QMainWindow):
             pass
         left = QVBoxLayout()
         left.setSpacing(1)
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
         t = QLabel(APP_NAME, objectName="title")
-        left.addWidget(t)
+        trow.addWidget(t, 0, Qt.AlignBottom)
+        self.lbl_author = QLabel(f"作者 {APP_AUTHOR}", objectName="author")
+        self.lbl_author.setStyleSheet(
+            "background:#16233a; color:#93c5fd; border:1px solid #26364f; border-radius:9px;"
+            " padding:2px 9px; font-size:12px; font-weight:600;")
+        self.lbl_author.setToolTip(
+            f"本工具由 {APP_AUTHOR} 开发维护 · GitHub / Gitee：{APP_AUTHOR}\n"
+            "反馈问题时请附上「导出诊断包」生成的 zip")
+        trow.addWidget(self.lbl_author, 0, Qt.AlignBottom)
+        left.addLayout(trow)
         self.lbl_sub = QLabel("支持 GTX 16 · RTX 20 / 30 / 40 系列 · 核心检查 / 开核 / 还原", objectName="subtitle")
         left.addWidget(self.lbl_sub)
         h.addLayout(left)
@@ -4534,6 +4589,13 @@ class MainWindow(QMainWindow):
         self.pbar.setFixedHeight(4)
         self.pbar.hide()
         outer.addWidget(self.pbar)
+
+        # 主体：左侧主内容列 + 右侧常驻「关注作者」卡片（抖音二维码直接贴出，无需点击）
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        col = QVBoxLayout()
+        col.setSpacing(8)
+        self._col = col
 
         # performance position banner
         self.perf_card = QFrame(objectName="perfcard")
@@ -4564,7 +4626,7 @@ class MainWindow(QMainWindow):
         pl.addLayout(pr)
         self.perf_card.setStyleSheet("QFrame#perfcard { background:#111c30; border:1px solid #1e2d47; border-radius:12px; }")
         self.perf_pct.setStyleSheet("color:#64748b;")
-        outer.addWidget(self.perf_card)
+        col.addWidget(self.perf_card)
 
         # metric cards
         cards = QHBoxLayout()
@@ -4575,7 +4637,7 @@ class MainWindow(QMainWindow):
         self.card_ver = self._mk_card("解锁判定（FEAT 覆盖）", "--", "SS / Quadro 覆盖状态")
         for c in (self.card_tpc, self.card_sm, self.card_plm, self.card_ver):
             cards.addWidget(c[0], 1)
-        outer.addLayout(cards)
+        col.addLayout(cards)
 
         # matrix card
         mcard = QFrame(objectName="card")
@@ -4596,7 +4658,7 @@ class MainWindow(QMainWindow):
         self.grid.setVerticalSpacing(5)
         ml.addLayout(self.grid)
         self._render_matrix_placeholder()
-        outer.addWidget(mcard)
+        col.addWidget(mcard)
 
         # conclusion card
         self.ccard = QFrame(objectName="card")
@@ -4609,7 +4671,7 @@ class MainWindow(QMainWindow):
         self.concl_body.setTextInteractionFlags(Qt.TextSelectableByMouse)
         cl.addWidget(self.concl_title)
         cl.addWidget(self.concl_body)
-        outer.addWidget(self.ccard)
+        col.addWidget(self.ccard)
 
         # details card (3 列 × 4 行 + 校验条 + 实时状态)
         dcard = QFrame(objectName="card")
@@ -4656,7 +4718,7 @@ class MainWindow(QMainWindow):
         self.lbl_live.setWordWrap(True)
         self.lbl_live.hide()
         dl.addWidget(self.lbl_live)
-        outer.addWidget(dcard)
+        col.addWidget(dcard)
 
         # buttons
         bh = QHBoxLayout()
@@ -4676,7 +4738,7 @@ class MainWindow(QMainWindow):
         bh.addStretch(1)
         bh.addWidget(self.btn_check)
         bh.addWidget(self.btn_unlock)
-        outer.addLayout(bh)
+        col.addLayout(bh)
 
         # log header + log
         lh = QHBoxLayout()
@@ -4701,12 +4763,12 @@ class MainWindow(QMainWindow):
         lh.addWidget(self.btn_export)
         lh.addWidget(self.btn_diagpkg)
         lh.addWidget(self.btn_log)
-        outer.addLayout(lh)
+        col.addLayout(lh)
         self.log = QPlainTextEdit(objectName="log")
         self.log.setReadOnly(True)
         self.log.setFixedHeight(56)
         self.log.setPlainText("就绪。")
-        outer.addWidget(self.log)
+        col.addWidget(self.log)
 
         # footer（分两行，可换行，避免长路径撑宽窗口）
         ft = QVBoxLayout()
@@ -4720,22 +4782,122 @@ class MainWindow(QMainWindow):
         self.lbl_foot2 = QLabel("开核会修改驱动注册表、磁盘分区与固件启动项，请先阅读说明", objectName="subtitle")
         self.lbl_foot2.setWordWrap(True)
         frow.addWidget(self.lbl_foot2, 1)
+        ft.addLayout(frow)
+        col.addLayout(ft)
+
+        body.addLayout(col, 1)
+        body.addWidget(self._build_author_card(), 0, Qt.AlignTop)
+        outer.addLayout(body)
+        outer.addStretch(1)
+
+    def _build_author_card(self):
+        """右侧常驻「关注作者」卡片：抖音号二维码直接展示（始终可见，无需点击），并提供 GitHub / Gitee 主页入口。"""
+        card = QFrame(objectName="authorcard")
+        card.setFixedWidth(204)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(5)
+
+        ttl = QLabel(f"关注作者 {APP_AUTHOR}", objectName="atitle")
+        ttl.setAlignment(Qt.AlignCenter)
+        lay.addWidget(ttl)
+        sub = QLabel("教程 · 更新动态 · 问题反馈", objectName="asub")
+        sub.setAlignment(Qt.AlignCenter)
+        lay.addWidget(sub)
+        lay.addSpacing(4)
+
+        # 抖音号二维码：直接贴出来，不需要像打赏那样点按钮才看到
+        self.lbl_douyin_qr = QLabel(objectName="douyinQR")
+        self.lbl_douyin_qr.setAlignment(Qt.AlignCenter)
+        self.lbl_douyin_qr.setFixedSize(172, 172)
+        self.douyin_qr = load_douyin_qr()
+        self.has_douyin_qr = not self.douyin_qr.isNull()
+        if self.has_douyin_qr:
+            self.lbl_douyin_qr.setPixmap(
+                self.douyin_qr.scaled(172, 172, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.lbl_douyin_qr.setText("抖音二维码缺失")
+            self.lbl_douyin_qr.setStyleSheet("background:#313a3e; color:#94a3b8; border-radius:10px; font-size:12px;")
+        self.lbl_douyin_qr.setToolTip("打开抖音 App 扫一扫，关注作者抖音号")
+        lay.addWidget(self.lbl_douyin_qr, 0, Qt.AlignHCenter)
+
+        dy = QLabel(f"抖音号：{AUTHOR_DOUYIN_ID}", objectName="dyid")
+        dy.setAlignment(Qt.AlignCenter)
+        dy.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(dy)
+        hint = QLabel("打开抖音 App 扫一扫关注", objectName="asub")
+        hint.setAlignment(Qt.AlignCenter)
+        lay.addWidget(hint)
+
+        lay.addSpacing(4)
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet("background:#1e2d47; border:none;")
+        lay.addWidget(line)
+        lay.addSpacing(2)
+
+        cap = QLabel("访问作者主页", objectName="acap")
+        cap.setAlignment(Qt.AlignCenter)
+        lay.addWidget(cap)
+        self.btn_github = QPushButton("GitHub 主页")
+        self.btn_github.setObjectName("linkbtn")
+        self.btn_github.setCursor(Qt.PointingHandCursor)
+        self.btn_github.setToolTip(AUTHOR_GITHUB_URL)
+        self.btn_github.clicked.connect(lambda: self._open_author_url(AUTHOR_GITHUB_URL))
+        lay.addWidget(self.btn_github)
+        self.btn_gitee = QPushButton("Gitee 主页")
+        self.btn_gitee.setObjectName("linkbtn")
+        self.btn_gitee.setCursor(Qt.PointingHandCursor)
+        self.btn_gitee.setToolTip(AUTHOR_GITEE_URL)
+        self.btn_gitee.clicked.connect(lambda: self._open_author_url(AUTHOR_GITEE_URL))
+        lay.addWidget(self.btn_gitee)
+
+        # 联系作者（弹出作者微信二维码）与 检查更新（从页脚移入侧栏）
+        lay.addSpacing(2)
+        self.btn_contact = QPushButton("联系作者")
+        self.btn_contact.setObjectName("contact")
+        self.btn_contact.setCursor(Qt.PointingHandCursor)
+        self.btn_contact.setToolTip("遇到使用问题或建议？点开扫码添加作者微信")
+        self.btn_contact.clicked.connect(self.open_contact)
+        lay.addWidget(self.btn_contact)
         self.btn_update = QPushButton("检查更新")
         self.btn_update.setObjectName("update")
         self.btn_update.setCursor(Qt.PointingHandCursor)
         self.btn_update.setToolTip(f"当前版本 v{APP_VER}：检查 GitHub / Gitee 上的最新正式版，"
                                    "可在软件内直接下载、校验并更新（启动时自动检查一次）")
         self.btn_update.clicked.connect(self.open_update)
-        frow.addWidget(self.btn_update, 0, Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(self.btn_update)
+
+        # 打赏作者：从页脚移入侧栏，常驻高亮显示
+        lay.addSpacing(5)
+        line2 = QFrame()
+        line2.setFixedHeight(1)
+        line2.setStyleSheet("background:#2b3a24; border:none;")
+        lay.addWidget(line2)
+        lay.addSpacing(3)
+        dcap = QLabel("喜欢这个工具？请作者喝杯咖啡", objectName="acap")
+        dcap.setAlignment(Qt.AlignCenter)
+        lay.addWidget(dcap)
         self.btn_donate = QPushButton("♥ 打赏作者")
         self.btn_donate.setObjectName("donate")
         self.btn_donate.setCursor(Qt.PointingHandCursor)
         self.btn_donate.setToolTip("如果这个工具帮到了你，可以请作者喝杯咖啡（微信扫码，完全自愿）")
         self.btn_donate.clicked.connect(self.open_donate)
-        frow.addWidget(self.btn_donate, 0, Qt.AlignRight | Qt.AlignVCenter)
-        ft.addLayout(frow)
-        outer.addLayout(ft)
-        outer.addStretch(1)
+        lay.addWidget(self.btn_donate)
+        return card
+
+    def _open_author_url(self, url):
+        """用系统默认浏览器打开作者主页；打不开时弹窗给出可手动复制的地址。"""
+        try:
+            ok = bool(webbrowser.open(url))
+        except Exception:
+            ok = False
+        if not ok:
+            try:
+                QMessageBox.information(self, "访问作者主页", "未能自动打开浏览器，请手动访问：\n" + url)
+            except Exception:
+                pass
+        return ok
 
     def _apply_perf(self, d, kind):
         """顶部性能定位横幅：主句 + 数据行 + 估算口径说明。"""
@@ -4812,13 +4974,20 @@ class MainWindow(QMainWindow):
     def _set_dense(self, dense, ultra=False):
         """矩阵行很多（如 AD102 12 行）时收紧外层间距，保证 1080p 一屏仍无滚动条。"""
         try:
+            col = getattr(self, "_col", None)
             if dense and ultra:
+                if col is not None:
+                    col.setSpacing(4)
                 self._outer.setSpacing(4)
                 self._outer.setContentsMargins(22, 4, 22, 4)
             elif dense:
+                if col is not None:
+                    col.setSpacing(5)
                 self._outer.setSpacing(5)
                 self._outer.setContentsMargins(22, 6, 22, 6)
             else:
+                if col is not None:
+                    col.setSpacing(8)
                 self._outer.setSpacing(8)
                 self._outer.setContentsMargins(22, 10, 22, 8)
         except Exception:
@@ -5028,7 +5197,7 @@ class MainWindow(QMainWindow):
         L = []
         ap = L.append
         ap("=" * 68)
-        ap(f" {APP_NAME} (NvUnlockTool) v{APP_VER} — 诊断报告")
+        ap(f" {APP_NAME} (NvUnlockTool) v{APP_VER} · 作者 {APP_AUTHOR} — 诊断报告")
         ap(f" 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         try:
             ap(f" 系统：{platform.platform()}")
@@ -5184,6 +5353,13 @@ class MainWindow(QMainWindow):
             dlg.exec()
         except Exception as e:
             QMessageBox.information(self, "打赏作者", "收款码打开失败：" + str(e))
+
+    def open_contact(self):
+        try:
+            dlg = ContactDialog(self)
+            dlg.exec()
+        except Exception as e:
+            QMessageBox.information(self, "联系作者", "微信二维码打开失败：" + str(e))
 
     # ---------- in-app update
     def _startup_tasks(self):
@@ -6219,6 +6395,7 @@ class DonateDialog(QDialog):
         self.setStyleSheet(
             "QDialog#donate { background:#0d1829; }"
             "QLabel#dtitle { color:#f8fafc; font-size:16px; font-weight:700; }"
+            "QLabel#dauthor { color:#93c5fd; font-size:12px; font-weight:600; }"
             "QLabel#dsub { color:#cbd5e1; font-size:12px; }"
             "QLabel#dcap { color:#e2e8f0; font-size:13px; font-weight:600; }"
             "QLabel#dnote { color:#7f92ad; font-size:11px; }"
@@ -6233,6 +6410,9 @@ class DonateDialog(QDialog):
         t = QLabel("感谢支持", objectName="dtitle")
         t.setAlignment(Qt.AlignCenter)
         lay.addWidget(t)
+        au = QLabel(f"作者：{APP_AUTHOR}", objectName="dauthor")
+        au.setAlignment(Qt.AlignCenter)
+        lay.addWidget(au)
         sub = QLabel("如果这个工具帮到了你，欢迎扫码请作者喝杯咖啡", objectName="dsub")
         sub.setWordWrap(True)
         sub.setAlignment(Qt.AlignCenter)
@@ -6257,6 +6437,76 @@ class DonateDialog(QDialog):
         cap.setAlignment(Qt.AlignCenter)
         lay.addWidget(cap)
         note = QLabel("打赏完全自愿，不影响任何功能", objectName="dnote")
+        note.setAlignment(Qt.AlignCenter)
+        lay.addWidget(note)
+        btn = QPushButton("关闭")
+        btn.setObjectName("ghost")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFixedHeight(34)
+        btn.setMinimumWidth(96)
+        btn.clicked.connect(self.accept)
+        lay.addWidget(btn)
+
+
+class ContactDialog(QDialog):
+    """联系作者：弹出作者微信二维码，扫码添加好友。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("联系作者")
+        self.setModal(True)
+        self.setObjectName("contact")
+        self.setFixedWidth(340)
+        try:
+            ic = load_icon()
+            if not ic.isNull():
+                self.setWindowIcon(ic)
+        except Exception:
+            pass
+        self.setStyleSheet(
+            "QDialog#contact { background:#0d1829; }"
+            "QLabel#dtitle { color:#f8fafc; font-size:16px; font-weight:700; }"
+            "QLabel#dauthor { color:#93c5fd; font-size:12px; font-weight:600; }"
+            "QLabel#dsub { color:#cbd5e1; font-size:12px; }"
+            "QLabel#dcap { color:#e2e8f0; font-size:13px; font-weight:600; }"
+            "QLabel#dnote { color:#7f92ad; font-size:11px; }"
+            "QFrame#qrwrap { background:#ffffff; border:1px solid #2a3b59; border-radius:12px; }"
+            # 与打赏弹窗一致：避免全局 ghost 按钮 11px 上下 padding 把“关闭”裁掉
+            "QPushButton#ghost { padding: 0px 16px; font-size:13px; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 18)
+        lay.setSpacing(9)
+        t = QLabel("联系作者", objectName="dtitle")
+        t.setAlignment(Qt.AlignCenter)
+        lay.addWidget(t)
+        au = QLabel(f"作者：{APP_AUTHOR}", objectName="dauthor")
+        au.setAlignment(Qt.AlignCenter)
+        lay.addWidget(au)
+        sub = QLabel("遇到使用问题或有建议，欢迎扫码添加作者微信", objectName="dsub")
+        sub.setWordWrap(True)
+        sub.setAlignment(Qt.AlignCenter)
+        lay.addWidget(sub)
+        wrap = QFrame(objectName="qrwrap")
+        wl = QVBoxLayout(wrap)
+        wl.setContentsMargins(10, 10, 10, 10)
+        wl.setSpacing(0)
+        ql = QLabel()
+        ql.setAlignment(Qt.AlignCenter)
+        ql.setFixedSize(224, 224)
+        self.qr = load_wechat_qr()
+        self.has_qr = not self.qr.isNull()
+        if self.has_qr:
+            ql.setPixmap(self.qr.scaled(220, 220, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            ql.setText("微信二维码图片缺失")
+            ql.setStyleSheet("color:#334155; font-size:12px;")
+        wl.addWidget(ql, 0, Qt.AlignCenter)
+        lay.addWidget(wrap, 0, Qt.AlignHCenter)
+        cap = QLabel("微信扫码 · 添加作者为好友", objectName="dcap")
+        cap.setAlignment(Qt.AlignCenter)
+        lay.addWidget(cap)
+        note = QLabel("添加时请备注来意（如：开核工具问题）", objectName="dnote")
         note.setAlignment(Qt.AlignCenter)
         lay.addWidget(note)
         btn = QPushButton("关闭")

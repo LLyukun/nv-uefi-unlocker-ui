@@ -471,7 +471,7 @@ print("8. result / cleanup / frozen OK")
 # ------------------------------------------- 9. 源码静态断言（界面接线与发布约定）
 _SRC = open(os.path.join(ROOT, "app", "NvUnlockTool.py"), encoding="utf-8").read()
 for needle in [
-    'APP_VER = "1.4.0"',
+    'APP_VER = "1.4.1"',
     'UPDATE_REPO_OWNER = "LLyukun"',
     'releases/latest',
     'def check_latest_release', 'def parse_update_release', 'def extract_update_sha256',
