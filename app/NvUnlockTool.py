@@ -19,6 +19,7 @@ import platform
 import threading
 import subprocess
 import traceback
+import zipfile
 from pathlib import Path
 from datetime import datetime
 
@@ -31,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "NV 开核工具"
-APP_VER = "1.3.8"
+APP_VER = "1.3.9"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---------------------------------------------------------------- paths ------
@@ -1226,20 +1227,24 @@ def fw_boot_order(want_guid=""):
     """
     out = {"ok": False, "order": [], "our_pos": -1, "first": "", "our_guid": "", "error": "",
            "bootsequence": "", "our_exists": False, "our_desc": "", "desc_changed": False,
-           "expected_guid": "", "entries": []}
+           "expected_guid": "", "entries": [], "raw": ""}
     try:
         rc, txt = bcd(["/enum", "{fwbootmgr}"])
     except Exception as e:
         out["error"] = str(e)
         return out
+    raw_txt = (txt or "").strip()
+    out["raw"] = raw_txt[:4000]
+    compact = re.sub(r"\s+", " ", raw_txt)
     if rc != 0:
-        out["error"] = re.sub(r"\s+", " ", (txt or "").strip())[:120] or f"exit {rc}"
+        out["error"] = compact[:200] or f"exit {rc}"
         return out
-    parsed = parse_fwbootmgr(txt)
+    parsed = parse_fwbootmgr(raw_txt)
     order = parsed["order"]
     out["bootsequence"] = parsed["bootsequence"]
     if not order:
-        out["error"] = "未解析到 displayorder"
+        out["error"] = ("未解析到 displayorder" +
+                        (f"（bcdedit 原始输出：{compact[:300]}）" if compact else "（bcdedit 无输出）"))
         return out
     descs = {}
     try:
@@ -1389,6 +1394,31 @@ def _fw_entry_state(fw):
     return pos, bool(exists)
 
 
+def verify_legacy_head(guid):
+    """兼容模式（置顶启动）写入 /addfirst 后的回读校验。
+
+    仅检查 bcdedit 返回码不够：固件可能拒绝、改写或删除自建启动项，或被其它启动项顶到后面；
+    必须回读 {fwbootmgr} 确认 NVUEFI-Unlocker 真的排在第 1 位，否则不能报告“部署完成”。
+    返回 (ok, detail)：ok=True 时 detail 是校验成功说明；False 时是带处理建议的中文报错。"""
+    fv = fw_boot_order(guid)
+    if not fv.get("ok"):
+        return False, ("兼容模式置顶写入后回读校验失败：仍无法读取固件启动顺序（" + _fw_err_brief(fv) + "）。\n"
+                       "置顶是否生效无法确认，已中止部署（避免显示“部署完成”但重启后仍可开核）。\n"
+                       "处理：进 BIOS 确认 Windows Boot Manager 在启动顺序中，关闭 CSM / Fast Boot / 启动顺序锁定，"
+                       "并排除第三方引导（rEFInd / OpenCore / Clover / GRUB）接管后重试；"
+                       "同时点“导出诊断包”把 zip 发给作者。")
+    cp, ce = _fw_entry_state(fv)
+    if not ce or cp != 0:
+        d = ("固件里已找不到刚写入的 NVUEFI-Unlocker 启动项" if not ce
+             else f"NVUEFI-Unlocker 在启动顺序第 {cp + 1} 位（应为第 1 位）")
+        return False, ("兼容模式置顶写入后回读校验失败：" + d + "。\n"
+                       "置顶没有生效（可能被固件改写/删除，或被其它启动项顶到后面），已中止部署。\n"
+                       "处理：进 BIOS 关闭 CSM / Fast Boot / 启动顺序锁定并确认 Windows Boot Manager 正常，"
+                       "排除第三方引导接管后重试；点“导出诊断包”把 zip 发给作者。")
+    return True, (f"NVUEFI-Unlocker 已在固件启动顺序第 1 位"
+                  f"（固件描述：{fv.get('our_desc') or 'NVUEFI-Unlocker'}）")
+
+
 def loader_ran_this_boot(bd):
     """本次开机（本次 Windows 启动）解锁器是否运行过。旧诊断字典无 this_boot 字段时按“运行过”处理。"""
     log = (bd or {}).get("log") or {}
@@ -1449,6 +1479,15 @@ def partial_unlock_hint(bd, d):
     return head + "可点“重新部署（修复启动项）”重写载荷（含 tpc_unlock）后再试；若仍如此，请把 NVUEFI 分区上的 loader.log 发给作者。"
 
 
+def _fw_err_brief(fw, limit=120):
+    """把固件启动顺序读取错误压缩成一句（去掉附带的原始输出片段，原始输出留给日志/诊断包）。"""
+    err = re.sub(r"\s+", " ", str((fw or {}).get("error") or "")).strip()
+    err = err.split("（bcdedit")[0].strip()
+    if not err:
+        return "未知原因"
+    return err if len(err) <= limit else err[:limit - 1] + "…"
+
+
 def boot_diag_hint(bd, unlocked=False):
     """未解锁时，给结论卡片补一句定位提示；无需提示时返回空串。"""
     bd = bd or {}
@@ -1477,12 +1516,17 @@ def boot_diag_hint(bd, unlocked=False):
                 base = (f"⚠ 开机解锁记录：本次开机没有运行解锁器 —— loader.log 还是之前那次开机的记录"
                         f"（最后写入 {log.get('mtime_str')}）。")
         else:
-            base = ("⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log —— 重启时解锁器没被执行"
-                    "（启动项未生效或 Secure Boot 仍开启）。")
+            base = "⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log —— 重启时解锁器没被执行。"
         if oneshot:
             if not rearm_task_ready(bd):
                 return ("\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，且开机自检任务缺失/被禁用 —— 下次开机不会触发解锁器；"
                         "请点“重新部署（修复启动项）”重装触发任务，详情见下方运行日志。")
+            if not fw.get("ok"):
+                return ("\n" + base + "固件启动顺序读取失败（" + _fw_err_brief(fw) + "）："
+                        "无法确认 NVUEFI-Unlocker 启动项是否生效，也无法确认一次性 BootNext 是否写入成功。"
+                        "常见原因：第三方引导接管启动（rEFInd / OpenCore / Clover / GRUB）、主板锁定启动顺序（Boot Order Lock）、"
+                        "Fast Boot 或固件变量异常。请点“导出诊断包”发给作者；并进 BIOS 把 Windows Boot Manager 设为第一启动项、"
+                        "关闭 CSM / Fast Boot / 启动顺序锁定后再试，详情见下方运行日志。")
             if fw.get("ok") and not exists:
                 return ("\n⚠ 开机解锁记录：NVUEFI 分区上没有 loader.log，且固件里已找不到 NVUEFI-Unlocker 启动项"
                         + (f"（记录 {gshow}）" if gshow else "")
@@ -1501,6 +1545,12 @@ def boot_diag_hint(bd, unlocked=False):
                     "或被安全软件/优化软件拦截了该任务。进入桌面等 15 秒以上再重启一次；仍不行请点“重新部署（修复启动项）”，"
                     "详情见下方运行日志。")
         # 旧版置顶 / 兼容模式（每次开机先运行解锁器）
+        if not fw.get("ok"):
+            return ("\n" + base + "固件启动顺序读取失败（" + _fw_err_brief(fw) + "）："
+                    "无法确认 NVUEFI-Unlocker 启动项是否写入固件，也无法确认它是否在启动顺序第 1 位。"
+                    "常见原因：第三方引导接管启动（rEFInd / OpenCore / Clover / GRUB）、OEM 主板锁定启动顺序、"
+                    "BIOS 重置或固件变量异常。请点“导出诊断包”发给作者；并进 BIOS 确认 Windows Boot Manager 在启动顺序中、"
+                    "关闭 CSM / Fast Boot / 启动顺序锁定后重新部署，详情见下方运行日志。")
         if fw.get("ok") and pos > 0:
             if compat:
                 return ("\n" + base + f"兼容模式下 NVUEFI-Unlocker 排在第 {pos + 1} 位（应固定在启动顺序第 1 位）"
@@ -1599,7 +1649,12 @@ def boot_diag_log_lines(bd, unlocked=False):
         if not unlocked and log.get("tail"):
             out.append("    loader.log 末尾：" + log["tail"][-1][:220])
     elif mode in ("tool", "manual"):
-        out.append(f"⚠ 未找到开机解锁日志 {bd.get('letter') or 'NVUEFI:'}\\loader.log —— 部署后重启时解锁器没有运行（启动项未生效或 Secure Boot 仍开启）")
+        if not fw.get("ok"):
+            out.append(f"⚠ 未找到开机解锁日志 {bd.get('letter') or 'NVUEFI:'}\\loader.log —— 部署后重启时解锁器没有运行；"
+                       f"且固件启动顺序读取失败（{_fw_err_brief(fw)}），无法确认启动项是否写入/生效，请导出诊断包发给作者。")
+        else:
+            out.append(f"⚠ 未找到开机解锁日志 {bd.get('letter') or 'NVUEFI:'}\\loader.log —— 部署后重启时解锁器没有运行"
+                       "（启动项未生效 / 固件未执行；若启动项正常，多为 Secure Boot 仍开启）")
     return out
 
 
@@ -1694,6 +1749,189 @@ def smi_snapshot():
 
     return (f"GPU 实时状态：{num(parts[0])} °C · 功耗 {num(parts[1])} / {num(parts[2])} W · "
             f"核心 {num(parts[3])} MHz · 显存 {num(parts[4])} MHz · 占用 {num(parts[5])}%")
+
+
+# ------------------------------------------------------ diag bundle (v1.3.9) --
+def _bundle_cmd_text(args, timeout=25):
+    """执行只读诊断命令，把命令行 / 返回码 / 输出整理成纯文本（失败不抛异常）。"""
+    try:
+        rc, out, err = run_hidden(list(args), timeout=timeout, enc="mbcs")
+    except Exception as e:
+        return "$ " + " ".join(str(a) for a in args) + "\n[执行失败] " + str(e) + "\n"
+    s = "$ " + " ".join(str(a) for a in args) + f"\n[exit {rc}]\n" + (out or "")
+    if (err or "").strip():
+        s += "\n[stderr]\n" + err
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _bundle_ps_text(script, timeout=45):
+    """执行只读 PowerShell 诊断脚本（失败不抛异常，把错误写进结果）。"""
+    try:
+        rc, out, err = run_ps_text(script, timeout=timeout)
+    except Exception as e:
+        return "[PowerShell 执行失败] " + str(e) + "\n"
+    s = f"[exit {rc}]\n" + (out or "")
+    if (err or "").strip():
+        s += "\n[stderr]\n" + err
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _bundle_read_text(path, tail_bytes=300000):
+    """读取文本文件（超长取末尾）；不存在或失败返回 None。"""
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return None
+        b = p.read_bytes()
+        if len(b) > tail_bytes:
+            b = b[-tail_bytes:]
+        return b.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    except Exception:
+        return None
+
+
+def _bundle_drive(letter):
+    """把 X / X: / X:\\ 归一成 'X:'；无效返回空串。"""
+    s = str(letter or "").strip().replace("\\", "").replace("/", "").replace(":", "").upper()
+    return (s + ":") if (len(s) == 1 and s.isalpha()) else ""
+
+
+def collect_diag_bundle(report_text="", boot_diag=None, deploy_info=None):
+    """收集“导出诊断包”的全部内容：返回 {zip 内文件名: 文本}。只读操作，单项失败不影响其它项。"""
+    files = {}
+    boot_diag = boot_diag or {}
+    deploy_info = deploy_info or {}
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # state.json（先读，后面定位 NVUEFI 分区盘符要用）
+    st = None
+    st_text = _bundle_read_text(STATE_FILE)
+    if st_text:
+        try:
+            st = json.loads(st_text)
+        except Exception:
+            st = None
+    files["05_state.json"] = st_text or "(未找到 state.json：本机没有通过本工具部署过)\n"
+
+    # NVUEFI 分区盘符
+    letter = _bundle_drive(deploy_info.get("letter"))
+    if not letter and isinstance(st, dict):
+        letter = _bundle_drive((st.get("stick") or {}).get("letter"))
+    if not letter:
+        letter = _bundle_drive(boot_diag.get("letter"))
+    if not letter:
+        try:
+            letter = _bundle_drive(find_nvuefi_letter())
+        except Exception:
+            letter = ""
+
+    files["00_README.txt"] = (
+        f"NvUnlockTool 诊断包（v{APP_VER}）\n"
+        f"生成时间：{now}\n"
+        "============================================================\n"
+        "这是“导出诊断包”生成的一键诊断资料，请把整个 zip 原样发给作者。\n\n"
+        "文件说明：\n"
+        "  01_report.txt              程序内“导出报告”的完整内容（结论 / 矩阵 / 开机解锁诊断 / 运行日志 / 原始 ssdiag 输出）\n"
+        "  02_bcdedit_fwbootmgr.txt   bcdedit /enum {fwbootmgr} 原始输出（固件启动顺序 + 一次性 BootNext）\n"
+        "  03_bcdedit_firmware.txt    bcdedit /enum firmware 原始输出（固件启动项列表）\n"
+        "  04_bcdedit_bootmgr.txt     bcdedit /enum {bootmgr} 原始输出（Windows 启动管理器）\n"
+        "  05_state.json              本工具的部署记录（C:\\ProgramData\\NvUnlockTool\\state.json）\n"
+        "  06_rearm_bootnext.cmd      开机自检任务执行的触发脚本（一次性 BootNext）\n"
+        "  07_schtasks.txt            开机自检任务 NvUnlockTool-RearmBootNext 的注册信息\n"
+        "  08_hardware.txt            主板 / BIOS / 系统版本 / PEFirmwareType\n"
+        "  09_disks.txt               磁盘、分区与卷列表（Get-Disk / Get-Partition / Get-Volume）\n"
+        "  10_nvuefi_listing.txt      NVUEFI 分区上的文件清单（含 loader.log 大小与时间）\n"
+        "  11_loader.log              NVUEFI 分区上的 loader.log（存在时附带，末尾 300 KB）\n\n"
+        f"当前部署状态：{deploy_info.get('mode', 'unknown')} · NVUEFI 分区：{letter or '未识别'}\n"
+        "隐私提示：包内含显卡型号、Windows 版本、主板/BIOS 型号、磁盘卷信息与本机路径，不含密码；\n"
+        "只发给作者用于排查即可。\n")
+
+    files["01_report.txt"] = report_text or "(未生成报告)\n"
+
+    # ---- 固件启动项 / BCD 原始输出
+    bcd_exe = _sys_tool("bcdedit.exe")
+    files["02_bcdedit_fwbootmgr.txt"] = _bundle_cmd_text([bcd_exe, "/enum", "{fwbootmgr}"])
+    files["03_bcdedit_firmware.txt"] = _bundle_cmd_text([bcd_exe, "/enum", "firmware"], timeout=35)
+    files["04_bcdedit_bootmgr.txt"] = _bundle_cmd_text([bcd_exe, "/enum", "{bootmgr}"])
+    files["06_rearm_bootnext.cmd"] = _bundle_read_text(rearm_cmd_path(), tail_bytes=64 * 1024) or "(未找到 rearm_bootnext.cmd)\n"
+    files["07_schtasks.txt"] = _bundle_cmd_text([_sys_tool("schtasks.exe"), "/query", "/tn", REARM_TASK, "/v", "/fo", "list"])
+
+    # ---- 硬件 / 启动模式
+    pe_val = "(读取失败)"
+    try:
+        v = reg_get(r"SYSTEM\CurrentControlSet\Control", "PEFirmwareType")
+        pe_val = "未知（注册表无此值）" if v is None else str(v)
+    except Exception as e:
+        pe_val = f"(读取失败：{e})"
+    hw_ps = (
+        "$WarningPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue';"
+        "Write-Output '=== Win32_ComputerSystem ===';"
+        "Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue | Format-List Manufacturer,Model,SystemType,TotalPhysicalMemory | Out-String -Width 240;"
+        "Write-Output '=== Win32_BaseBoard ===';"
+        "Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Format-List Manufacturer,Product,Version | Out-String -Width 240;"
+        "Write-Output '=== Win32_BIOS ===';"
+        "Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Format-List Manufacturer,SMBIOSBIOSVersion,ReleaseDate | Out-String -Width 240;"
+        "Write-Output '=== Win32_OperatingSystem ===';"
+        "Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | Format-List Caption,Version,BuildNumber,LastBootUpTime | Out-String -Width 240"
+    )
+    files["08_hardware.txt"] = (
+        f"PEFirmwareType = {pe_val}（1=Legacy/BIOS，2=UEFI）\n"
+        f"程序版本 = {APP_VER} · 管理员 = {is_admin()} · 平台 = {platform.platform()}\n"
+        "固件探测 = " + firmware_probe_text(firmware_probe()) + "\n\n" + _bundle_ps_text(hw_ps, timeout=55))
+
+    # ---- 磁盘 / 分区 / 卷
+    disks_ps = (
+        "$WarningPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue';"
+        "Write-Output '=== Get-Disk ===';"
+        "Get-Disk -ErrorAction SilentlyContinue | Format-Table Number,FriendlyName,PartitionStyle,OperationalStatus,Size -AutoSize | Out-String -Width 240;"
+        "Write-Output '=== Get-Partition ===';"
+        "Get-Partition -ErrorAction SilentlyContinue | Format-Table DiskNumber,PartitionNumber,DriveLetter,Type,Size -AutoSize | Out-String -Width 240;"
+        "Write-Output '=== Get-Volume ===';"
+        "Get-Volume -ErrorAction SilentlyContinue | Format-Table DriveLetter,FileSystemLabel,FileSystem,DriveType,Size,SizeRemaining -AutoSize | Out-String -Width 240"
+    )
+    files["09_disks.txt"] = _bundle_ps_text(disks_ps, timeout=55)
+
+    # ---- NVUEFI 分区文件清单 + loader.log
+    if letter:
+        dl = letter + "\\"
+        lst_ps = (
+            "$WarningPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue';"
+            f"$r = {_ps_sq(dl)};"
+            "if (Test-Path -LiteralPath $r) {"
+            "Get-ChildItem -LiteralPath $r -Recurse -Force -ErrorAction SilentlyContinue | "
+            "Select-Object FullName,Length,LastWriteTime | Format-Table -AutoSize | Out-String -Width 260"
+            "} else { Write-Output ('路径不可访问: ' + $r) }"
+        )
+        files["10_nvuefi_listing.txt"] = (
+            f"NVUEFI 分区盘符：{letter}\n" + _bundle_ps_text(lst_ps, timeout=45))
+        lg = _bundle_read_text(Path(dl + "loader.log"), tail_bytes=300 * 1024)
+        if lg is None:
+            # 部署记录里可能存了其它盘符或临时路径，退回诊断里的路径
+            lp = ((boot_diag.get("log") or {}).get("path") or "")
+            if lp:
+                lg = _bundle_read_text(lp, tail_bytes=300 * 1024)
+        files["11_loader.log"] = lg if lg is not None else f"(未找到 {dl}loader.log —— 上次重启解锁器可能没有运行)\n"
+    else:
+        files["10_nvuefi_listing.txt"] = "(未识别到 NVUEFI 分区盘符；请查看 09_disks.txt 里的卷列表)\n"
+        files["11_loader.log"] = "(未识别到 NVUEFI 分区，未读取 loader.log)\n"
+
+    return files
+
+
+def write_diag_bundle(zip_path, report_text="", boot_diag=None, deploy_info=None):
+    """把诊断包写成 zip；返回 (Path, 文件数)。"""
+    files = collect_diag_bundle(report_text, boot_diag, deploy_info)
+    p = Path(zip_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(str(p), "w", zipfile.ZIP_DEFLATED) as z:
+        for name in sorted(files):
+            content = files[name]
+            if isinstance(content, (bytes, bytearray)):
+                data = bytes(content)
+            else:
+                data = str(content).encode("utf-8-sig")
+            z.writestr(name, data)
+    return p, len(files)
 
 
 # ------------------------------------------------------------ powershell ----
@@ -2256,10 +2494,13 @@ def firmware_probe():
     不能只凭 bcdedit /enum {fwbootmgr} 失败就断言“不是 UEFI”：个别机器上系统是 UEFI
     启动，但 bcdedit 读固件启动变量会失败（安全软件拦截、BCD 存储异常、固件不开放变量等）。
     这里结合注册表 PEFirmwareType（1=Legacy/BIOS，2=UEFI）+ bcdedit 结果分类：
-      kind = uefi           {fwbootmgr} 可读，正常 UEFI 启动
-             legacy         PEFirmwareType=1（Legacy/BIOS 启动）且 {fwbootmgr} 不可读
-             uefi-bcd-error PEFirmwareType=2（UEFI 启动）但 {fwbootmgr} 读不出来
-             unknown        注册表没有 PEFirmwareType 且 bcdedit 失败，无法判断
+      kind = uefi              {fwbootmgr} 可读且 displayorder 非空，正常 UEFI 启动
+             uefi-no-order     {fwbootmgr} 可读，但读不到 displayorder（启动顺序为空/被接管/未同步）
+             legacy            PEFirmwareType=1（Legacy/BIOS 启动）且 {fwbootmgr} 不可读
+             uefi-bcd-error    PEFirmwareType=2（UEFI 启动）但 {fwbootmgr} 读不出来
+             unknown           注册表没有 PEFirmwareType 且 bcdedit 失败，无法判断
+    注意：仅看到 {fwbootmgr} 字样还不够，必须真正解析出非空的 displayorder 才放行部署；
+    否则会出现“部署时静默降级到兼容模式、重启后仍显示可开核”的假成功。
     """
     pe = None
     try:
@@ -2272,18 +2513,28 @@ def firmware_probe():
         rc, out = bcd(["/enum", "{fwbootmgr}"])
     except Exception as e:
         rc, out = -1, str(e)
-    out = out or ""
-    fw_ok = rc == 0 and ("{fwbootmgr}" in out or "displayorder" in out)
-    err = "" if fw_ok else re.sub(r"\s+", " ", out.strip()).rstrip("。. ")[:200]
-    if fw_ok:
-        kind = "uefi"
-    elif pe == 1:
-        kind = "legacy"
-    elif pe == 2:
-        kind = "uefi-bcd-error"
+    raw = (out or "").strip()
+    compact = re.sub(r"\s+", " ", raw)
+    parsed = parse_fwbootmgr(raw)
+    order = parsed.get("order") or []
+    if rc == 0 and order:
+        kind, ok = "uefi", True
+        err = ""
+    elif rc == 0:
+        kind, ok = "uefi-no-order", False
+        err = ("bcdedit 返回成功，但未解析到 displayorder"
+               + (f"（原始输出：{compact[:240]}）" if compact else "（bcdedit 无输出）"))
     else:
-        kind = "unknown"
-    return {"ok": fw_ok, "kind": kind, "pe_type": pe, "bcd_rc": rc, "bcd_error": err}
+        ok = False
+        err = compact.rstrip("。. ")[:200]
+        if pe == 1:
+            kind = "legacy"
+        elif pe == 2:
+            kind = "uefi-bcd-error"
+        else:
+            kind = "unknown"
+    return {"ok": ok, "kind": kind, "pe_type": pe, "bcd_rc": rc, "bcd_error": err,
+            "order_count": len(order), "bcd_raw": raw[:4000]}
 
 
 def fw_has_bootmgr():
@@ -2299,6 +2550,8 @@ def firmware_probe_text(probe):
     err = probe.get("bcd_error") or "无输出"
     if k == "uefi":
         return f"UEFI（{{fwbootmgr}} 可读，PEFirmwareType={pe_s}）"
+    if k == "uefi-no-order":
+        return (f"UEFI，但 {{fwbootmgr}} 读不到启动顺序（displayorder 为空，PEFirmwareType={pe_s}：{err}）")
     if k == "legacy":
         return f"Legacy/BIOS 启动（PEFirmwareType={pe_s}，{{fwbootmgr}} 不可用）"
     if k == "uefi-bcd-error":
@@ -2321,6 +2574,21 @@ def uefi_requirement_message(probe):
                 "     （N 为系统盘编号，可在“磁盘管理”看；无损把 MBR 转 GPT，需系统盘符合转换条件）；\n"
                 "  ③ 重启进系统后按 Win+R 运行 msinfo32，确认“BIOS 模式 = UEFI”，再打开本工具开核。\n"
                 "若主板不支持 UEFI 或不想转换，本工具无法在此机器上开核。")
+    if k == "uefi-no-order":
+        return ("系统是以 UEFI 模式启动的，bcdedit 也能读到 {fwbootmgr}，但里面没有启动顺序（displayorder 为空）。"
+                + (f"\n（bcdedit 返回：{err}）" if err else "") + "\n"
+                "开核依赖在固件启动顺序里注册 NVUEFI-Unlocker（一次性触发或兼容模式置顶）；"
+                "启动顺序读不出来时，写入既无法校验也不会可靠生效，继续部署只会得到“显示成功、重启后仍可开核”的假结果，因此已中止。\n"
+                "常见原因与处理（按可能性排序）：\n"
+                "  ① 第三方引导接管了启动（rEFInd / OpenCore / Clover / GRUB，常见于多系统或黑苹果）：\n"
+                "     开机进 BIOS/启动菜单，把 Windows Boot Manager 设为第一启动项后进入系统再重试；不需要的引导项先移除；\n"
+                "  ② OEM/品牌机主板锁定或保护启动顺序（Boot Order Lock / 启动项保护 / Fast Boot）：\n"
+                "     进 BIOS 关闭 CSM、Fast Boot、启动顺序锁定/保护，保存重启后再试；\n"
+                "  ③ BIOS 重置/升级后固件启动变量丢失：\n"
+                "     进 BIOS 确认能看到 Windows Boot Manager 启动项，保存一次再进入系统；\n"
+                "  ④ 安全软件拦截 bcdedit 访问固件变量：\n"
+                "     以管理员身份运行命令提示符执行 bcdedit /enum {fwbootmgr}，确认能看到 displayorder 再重试。\n"
+                "仍无法解决时，点程序日志区上方的“导出诊断包”按钮，把生成的 zip 发给作者（内含原始 bcdedit 输出）。")
     if k == "uefi-bcd-error":
         return ("系统是以 UEFI 模式启动的，但读取 UEFI 固件启动管理器（{fwbootmgr}）失败"
                 + (f"：{err}" if err else "") + "。\n"
@@ -2340,6 +2608,8 @@ def uefi_requirement_message(probe):
 BOOT_BADGE = {
     "uefi": ("启动模式：UEFI",
              "background:#0f2238; color:#7dd3fc; border:1px solid #1e4a6e;"),
+    "uefi-no-order": ("启动模式：UEFI（启动顺序不可读）",
+                      "background:#2a1d12; color:#fbbf24; border:1px solid #92400e;"),
     "legacy": ("启动模式：Legacy（传统）",
                "background:#2a1d12; color:#fbbf24; border:1px solid #92400e;"),
     "uefi-bcd-error": ("启动模式：UEFI（固件读取失败）",
@@ -2364,6 +2634,10 @@ def boot_mode_tip(probe):
     k = probe.get("kind") or "unknown"
     if k == "uefi":
         extra = "系统以 UEFI 模式启动，满足解锁器（.efi）的运行前提。"
+    elif k == "uefi-no-order":
+        extra = ("系统以 UEFI 模式启动，但读不到固件启动顺序（displayorder 为空）：多为第三方引导接管、"
+                 "主板锁定启动顺序或固件变量异常。请进 BIOS 确认 Windows Boot Manager 在启动顺序中，"
+                 "关闭 CSM / Fast Boot / 启动顺序锁定后重试；仍不行请点“导出诊断包”把 zip 发给作者。")
     elif k == "legacy":
         extra = ("系统以传统 Legacy/BIOS（CSM）方式启动，无法加载 UEFI 解锁器：请进 BIOS 关闭 CSM、"
                  "设为 UEFI Only，并用 mbr2gpt 把系统盘从 MBR 转为 GPT 后再开核。")
@@ -3097,6 +3371,9 @@ class DeployWorker(QThread):
                         if bs and bs != guid.lower():
                             self.log("    ⚠ 回读校验：一次性 BootNext 与刚写入的不一致（" + bs + "）；"
                                      "重启后若未解锁请重新部署。")
+                    else:
+                        self.log("    ⚠ 回读校验：无法读取固件启动顺序（" + _fw_err_brief(fwv) + "），"
+                                 "无法确认启动项与一次性 BootNext 是否真正写入；重启后若未解锁请点“导出诊断包”发给作者。")
                 else:
                     # 固件不支持 BootNext：改用兼容模式（置顶启动），并移除无用的自检任务
                     legacy = True
@@ -3116,8 +3393,12 @@ class DeployWorker(QThread):
                 rc, out = bcd(["/set", "{fwbootmgr}", "displayorder", guid, "/addfirst"])
                 if rc != 0:
                     raise RuntimeError("bcdedit displayorder 失败：" + out.strip()[:300])
+                ok_head, head_detail = verify_legacy_head(guid)
+                if not ok_head:
+                    raise RuntimeError(head_detail)
                 boot_mode = "legacy-head"
                 self.log(f"    固件启动项：NVUEFI-Unlocker {guid} → partition={letter} \\EFI\\BOOT\\BOOTX64.EFI（已置顶：每次开机先运行解锁器，再链式进入 Windows）")
+                self.log("    ✔ 回读校验：" + head_detail)
                 self.log("    兼容模式说明：与旧版一致，每次开机都会先运行解锁器；若解锁器链载 Windows 失败可能反复重启，"
                          "可进 BIOS 把 Windows Boot Manager 调回第一位，或进系统后点“还原”。")
         except Exception:
@@ -3369,8 +3650,9 @@ QPushButton#danger:hover { background: #2a1315; }
 QPushButton#danger:disabled { color: #5d4a4a; border-color: #3a2222; }
 QPushButton#mini { background: transparent; color: #93c5fd; border: 1px solid #2a3b59; border-radius: 6px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
 QPushButton#mini:hover { background: #1c2c47; }
-QPushButton#donate { background: transparent; color: #64748b; border: none; padding: 1px 3px; font-size: 11px; font-weight: 600; }
-QPushButton#donate:hover { color: #f59e0b; }
+QPushButton#donate { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #f59e0b, stop:1 #fb923c); color: #1a1205; border: 1px solid #fcd34d; border-radius: 9px; padding: 0px 12px; font-size: 11px; font-weight: 800; }
+QPushButton#donate:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #fbbf24, stop:1 #fdba74); border-color: #fef3c7; }
+QPushButton#donate:pressed { background: #d97706; }
 QLabel#bootmode { border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
 QPlainTextEdit#log { background: #070d18; color: #9fb3cc; border: 1px solid #1b2a42; border-radius: 10px; font-family: Consolas, "Courier New", monospace; font-size: 12px; padding: 5px; }
 QProgressBar#busy { background: #101c31; border: none; border-radius: 2px; }
@@ -3381,20 +3663,21 @@ QScrollBar::handle:vertical { background: #2b3d5c; border-radius: 4px; min-heigh
 
 CELL_STYLES = {
     "ON": "background:#0f261c; border:1px solid #1f8a53; color:#86efac;",
-    # Turing（GTX 16 / RTX 20）的 OFF：被熔丝关闭但健康可回收，开核时由 tpc_unlock = all-off 点亮
+    # Turing（GTX 16 / RTX 20）的 OFF：被熔丝关闭但健康，开核时可开核并点亮（tpc_unlock = all-off）
     "OFF": "background:#4a2c0a; border:1px solid #f59e0b; color:#fde68a; font-size:11px;",
-    # 非 Turing 家族（RTX 30/40）的 OFF：出厂熔丝屏蔽，本家族不回收 TPC，用虚线与“可回收”的琥珀色区分
+    # 非 Turing 家族（RTX 30/40）的 OFF：出厂熔丝屏蔽，本家族不可开核，用虚线与可开核的琥珀色区分
     "OFF_FIX": "background:#33241a; border:1px dashed #b45309; color:#e2c08c; font-size:11px;",
-    # DEF/CP 映射不可读的行：OFF 无法判定是否健康，单独用灰蓝虚线，不能当作可回收
+    # DEF/CP 映射不可读的行：OFF 无法判定是否健康，单独用灰蓝虚线，同样归为不可开核
     "OFF_UNK": "background:#242b38; border:1px dashed #64748b; color:#cbd5e1; font-size:11px;",
     "DEF": "background:#4c1414; border:1px solid #ef4444; color:#fecaca;",
     "REC": "background:#3b2f4a; border:1px solid #a78bfa; color:#ddd6fe;",
     "UNK": "background:#1c2637; border:1px solid #475569; color:#94a3b8;",
 }
-CELL_TEXT = {"ON": "ON", "OFF": "OFF·可回收", "OFF_FIX": "OFF·出厂", "OFF_UNK": "OFF·未判",
+CELL_TEXT = {"ON": "ON", "OFF": "OFF·可开核", "OFF_FIX": "OFF·不可开核", "OFF_UNK": "OFF·不可开核",
              "DEF": "DEF", "REC": "REC", "UNK": "??"}
-CELL_TIP = {"ON": "已启用 · 2 SM", "OFF": "被熔丝关闭 · 健康可回收（开核后点亮）",
-            "OFF_FIX": "出厂熔丝屏蔽 · 本家族不回收 TPC", "OFF_UNK": "DEF/CP 映射不可读（无法判定是否健康）",
+CELL_TIP = {"ON": "已启用 · 2 SM", "OFF": "被熔丝关闭 · 可开核（开核后点亮）",
+            "OFF_FIX": "出厂熔丝屏蔽 · 不可开核（本家族不回收 TPC）",
+            "OFF_UNK": "DEF/CP 映射不可读 · 不可开核（无法判定是否健康）",
             "DEF": "缺陷位 · 受保护", "REC": "RECONF 屏蔽", "UNK": "未知"}
 
 
@@ -3402,9 +3685,9 @@ def matrix_cell_view(d, row, ci, tok):
     """矩阵单元格显示键与 tooltip。
 
     OFF 分三态：
-      · OFF（Turing，GTX 16 / RTX 20）—— 被熔丝关闭但健康可回收，开核由 tpc_unlock = all-off 点亮；
-      · OFF_FIX（RTX 30 / 40，上游不写 tpc_unlock / gpc_unlock）—— 出厂屏蔽，本家族不回收；
-      · OFF_UNK（DEF/CP 映射不可读行）—— 无法判定是否健康，不计入可回收。
+      · OFF（Turing，GTX 16 / RTX 20）—— 被熔丝关闭但健康，开核时可开核（tpc_unlock = all-off 点亮）；
+      · OFF_FIX（RTX 30 / 40，上游不写 tpc_unlock / gpc_unlock）—— 出厂屏蔽，本家族不回收，不可开核；
+      · OFF_UNK（DEF/CP 映射不可读行）—— 无法判定是否健康，不可开核。
     """
     fam = FAMILIES.get((d or {}).get("family") or "") or {}
     tpc_ok = bool(fam.get("tpc_unlock"))
@@ -3421,14 +3704,14 @@ def matrix_cell_view(d, row, ci, tok):
         shown = tok
     tip = f"{name}.TPC{ci} · {CELL_TIP.get(shown, '')}"
     if row.get("unmapped"):
-        tip = f"{name}.TPC{ci} · DEF/CP 映射不可读（无法判定是否健康）"
+        tip = f"{name}.TPC{ci} · DEF/CP 映射不可读 · 不可开核（无法判定是否健康）"
     elif row.get("gpc_disabled"):
         tip = f"{name}.TPC{ci} · 整组 GPC 关闭（GPC disabled）"
-        tip += " · 健康可回收（gpc_unlock = all-off 两段式）" if tpc_ok else " · 出厂屏蔽，本家族不回收 TPC"
+        tip += " · 可开核（gpc_unlock = all-off 两段式）" if tpc_ok else " · 不可开核（出厂屏蔽，本家族不回收 TPC）"
     elif shown == "OFF_FIX":
-        tip = f"{name}.TPC{ci} · 出厂熔丝屏蔽（{series} 不回收 TPC，核心数保持出厂规格）"
+        tip = f"{name}.TPC{ci} · 出厂熔丝屏蔽 · 不可开核（{series} 不回收 TPC，核心数保持出厂规格）"
     elif shown == "OFF":
-        tip = f"{name}.TPC{ci} · 被熔丝关闭 · 健康可回收（开核后由 tpc_unlock 点亮）"
+        tip = f"{name}.TPC{ci} · 被熔丝关闭 · 可开核（开核后由 tpc_unlock 点亮）"
     return shown, tip
 
 
@@ -3720,12 +4003,18 @@ class MainWindow(QMainWindow):
         self.btn_copy.clicked.connect(self.copy_report)
         self.btn_export = QPushButton("导出报告")
         self.btn_export.setObjectName("mini")
+        self.btn_export.setToolTip("导出完整文本诊断报告（含原始 ssdiag 输出）")
         self.btn_export.clicked.connect(self.export_report)
+        self.btn_diagpkg = QPushButton("导出诊断包")
+        self.btn_diagpkg.setObjectName("mini")
+        self.btn_diagpkg.setToolTip("一键打包完整排查资料（zip）：诊断报告、原始 bcdedit 输出、部署记录、卷与 loader.log")
+        self.btn_diagpkg.clicked.connect(self.export_diag_bundle)
         self.btn_log = QPushButton("展开 ▾")
         self.btn_log.setObjectName("mini")
         self.btn_log.clicked.connect(self.toggle_log)
         lh.addWidget(self.btn_copy)
         lh.addWidget(self.btn_export)
+        lh.addWidget(self.btn_diagpkg)
         lh.addWidget(self.btn_log)
         outer.addLayout(lh)
         self.log = QPlainTextEdit(objectName="log")
@@ -3746,7 +4035,7 @@ class MainWindow(QMainWindow):
         self.lbl_foot2 = QLabel("开核会修改驱动注册表、磁盘分区与固件启动项，请先阅读说明", objectName="subtitle")
         self.lbl_foot2.setWordWrap(True)
         frow.addWidget(self.lbl_foot2, 1)
-        self.btn_donate = QPushButton("♡ 打赏作者")
+        self.btn_donate = QPushButton("♥ 打赏作者")
         self.btn_donate.setObjectName("donate")
         self.btn_donate.setCursor(Qt.PointingHandCursor)
         self.btn_donate.setToolTip("如果这个工具帮到了你，可以请作者喝杯咖啡（微信扫码，完全自愿）")
@@ -3902,6 +4191,7 @@ class MainWindow(QMainWindow):
         fam_ui = FAMILIES.get(d.get("family") or "") or {}
         fixed_off = 0
         reclaim_off = 0
+        unk_off = 0
         for gi, r in enumerate(d["matrix"]):
             rl = QLabel(r["name"], objectName="rowtag")
             self.grid.addWidget(rl, gi + 1, 0)
@@ -3918,6 +4208,8 @@ class MainWindow(QMainWindow):
                     fixed_off += 1
                 elif shown == "OFF":
                     reclaim_off += 1
+                elif shown == "OFF_UNK":
+                    unk_off += 1
                 cell = QLabel(CELL_TEXT.get(shown, "??"), objectName="cell")
                 cell.setAlignment(Qt.AlignCenter)
                 cell.setFixedHeight(cell_h)
@@ -3934,10 +4226,12 @@ class MainWindow(QMainWindow):
             self.grid.setColumnStretch(c, 1)
         lay = d.get("layout") or f"{d.get('gpc_n', '?')} GPC × {d.get('tpc_n', '?')} TPC × 2 SM"
         note = f"芯片 {d.get('die', '?')} · 满 die {lay} = {d.get('full_tpc', '?')} TPC / {d.get('full_sm', '?')} SM"
+        if reclaim_off:
+            note += " · OFF·可开核＝开核后点亮"
         if fixed_off:
-            note += " · OFF·出厂＝出厂屏蔽，不回收 TPC"
-        elif reclaim_off:
-            note += " · OFF·可回收＝开核后点亮"
+            note += " · OFF·不可开核＝出厂屏蔽"
+        elif unk_off and not reclaim_off:
+            note += " · OFF·不可开核＝映射不可读"
         self.lbl_matrix_note.setText(note)
 
     # ---------- helpers
@@ -4010,6 +4304,33 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "导出失败", str(e))
 
+    def export_diag_bundle(self):
+        """一键导出诊断包 zip（报告 + 原始 bcdedit 输出 + state + 卷/loader.log），方便用户发给作者排查。"""
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dflt = WORK_DIR / f"NvUnlockTool_diag_{ts}.zip"
+        desk = Path.home() / "Desktop"
+        path = (desk / dflt.name) if desk.is_dir() else dflt
+        try:
+            fn, _f = QFileDialog.getSaveFileName(self, "导出诊断包", str(path), "诊断包 (*.zip)")
+        except Exception:
+            fn = str(path)
+        if not fn:
+            return
+        if not fn.lower().endswith(".zip"):
+            fn += ".zip"
+        try:
+            txt = self.build_report(include_raw=True)
+            p, n = write_diag_bundle(fn, report_text=txt,
+                                     boot_diag=getattr(self, "boot_diag", None),
+                                     deploy_info=getattr(self, "deploy_info", None))
+            sz = os.path.getsize(str(p))
+            self.logline(f"诊断包已导出：{p}（{n} 个文件，{sz} 字节）；请把整个 zip 发给作者。")
+            QMessageBox.information(self, "诊断包已导出",
+                                    f"已生成诊断包：\n{p}\n\n共 {n} 个文件（{sz} 字节）。\n"
+                                    "排查时请把整个 zip 原样发给作者；包内含显卡/主板型号、Windows 版本与启动配置输出，不含密码。")
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", str(e))
+
     def build_report(self, include_raw=False):
         d = self.d or {}
         L = []
@@ -4053,7 +4374,8 @@ class MainWindow(QMainWindow):
                     parts = []
                     for i in range(nmax):
                         if i < len(r["cells"]):
-                            parts.append(f"[{CELL_TEXT.get(r['cells'][i], '??'):^4}]")
+                            _shown, _tip = matrix_cell_view(d, r, i, r["cells"][i])
+                            parts.append(f"[{CELL_TEXT.get(_shown, '??'):^4}]")
                         else:
                             parts.append("     ")
                     cells = " ".join(parts)
@@ -4115,6 +4437,8 @@ class MainWindow(QMainWindow):
                     s += " · ⚠ 固件中已无此启动项（请重新部署）"
                 elif pos < 0:
                     s += " · ⚠ 启动项已掉出启动顺序（请重新部署）"
+            elif fw.get("error"):
+                s += " · ⚠ 固件启动顺序读取失败（请导出诊断包）"
             if di.get("legacy_boot"):
                 if di.get("compat_boot"):
                     why = "一次性 BootNext 未生效" if di.get("boot_mode_reason") == "oneshot-missed" else "固件不支持 BootNext"

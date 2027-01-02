@@ -356,8 +356,8 @@ d = M.parse_ssdiag(S_3070)          # GA104（ga102），GPC4.TPC0 被熔丝关�
 row = d["matrix"][4]
 shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
 assert_eq(shown, "OFF_FIX", "3070 OFF shown")
-assert "出厂熔丝屏蔽" in tip and "RTX 30" in tip and "不回收 TPC" in tip, f"3070 OFF tip: {tip}"
-assert_eq(M.CELL_TEXT["OFF_FIX"], "OFF·出厂", "OFF_FIX text")
+assert "出厂熔丝屏蔽" in tip and "不可开核" in tip and "RTX 30" in tip and "不回收 TPC" in tip, f"3070 OFF tip: {tip}"
+assert_eq(M.CELL_TEXT["OFF_FIX"], "OFF·不可开核", "OFF_FIX text")
 assert "dashed" in M.CELL_STYLES["OFF_FIX"], "OFF_FIX style dashed"
 shown, tip = M.matrix_cell_view(d, row, 1, "ON")
 assert_eq((shown, tip), ("ON", "GPC4.TPC1 · 已启用 · 2 SM"), "3070 ON unchanged")
@@ -367,20 +367,20 @@ row = d["matrix"][0]
 assert_eq(row["gpc_disabled"], True, "4090 GPC0 disabled flag")
 shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
 assert_eq(shown, "OFF_FIX", "4090 gpc_disabled shown")
-assert "整组 GPC 关闭" in tip and "出厂屏蔽" in tip, f"4090 gpc_disabled tip: {tip}"
+assert "整组 GPC 关闭" in tip and "不可开核" in tip and "出厂屏蔽" in tip, f"4090 gpc_disabled tip: {tip}"
 
-d = M.parse_ssdiag(S_2080TI)        # Turing：OFF 仍是“健康可回收”，不改标为出厂屏蔽
+d = M.parse_ssdiag(S_2080TI)        # Turing：OFF 标注为“可开核”，不改标为出厂屏蔽
 row = d["matrix"][5]
 shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
 assert_eq(shown, "OFF", "2080Ti OFF shown")
-assert "健康可回收" in tip and "开核后" in tip and "出厂" not in tip, f"2080Ti OFF tip: {tip}"
+assert "可开核（开核后" in tip and "不可开核" not in tip and "出厂" not in tip, f"2080Ti OFF tip: {tip}"
 
-d = M.parse_ssdiag(S_1660S)         # GTX 1660 SUPER（TU116）：OFF 标注为可回收、开核点亮
+d = M.parse_ssdiag(S_1660S)         # GTX 1660 SUPER（TU116）：OFF 标注为可开核、开核点亮
 row = d["matrix"][2]
 shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
 assert_eq(shown, "OFF", "1660S OFF shown")
-assert "健康可回收" in tip and "tpc_unlock" in tip and "出厂" not in tip, f"1660S OFF tip: {tip}"
-assert_eq(M.CELL_TEXT["OFF"], "OFF·可回收", "OFF text")
+assert "可开核（开核后" in tip and "tpc_unlock" in tip and "不可开核" not in tip and "出厂" not in tip, f"1660S OFF tip: {tip}"
+assert_eq(M.CELL_TEXT["OFF"], "OFF·可开核", "OFF text")
 assert "dashed" not in M.CELL_STYLES["OFF"], "OFF style solid"
 k = M.classify(d)
 assert_eq(k[0], "can", "1660S classify kind")
@@ -389,15 +389,15 @@ assert "可回收 1 个 TPC" in k[1] and "开核后预计达到 12 TPC / 24 SM" 
 d = M.parse_ssdiag(S_TU_GPC)        # Turing 整 GPC 行：保持原提示并说明可回收
 row = d["matrix"][2]
 shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
-assert_eq((shown, tip), ("OFF", "GPC2.TPC0 · 整组 GPC 关闭（GPC disabled） · 健康可回收（gpc_unlock = all-off 两段式）"),
+assert_eq((shown, tip), ("OFF", "GPC2.TPC0 · 整组 GPC 关闭（GPC disabled） · 可开核（gpc_unlock = all-off 两段式）"),
           "TU GPC shown/tip")
 
-d = M.parse_ssdiag(S_UNMAPPED)      # 未映射行：单列 OFF_UNK（未判），不改标也不可回收
+d = M.parse_ssdiag(S_UNMAPPED)      # 未映射行：单列 OFF_UNK（映射不可读），统一归为不可开核
 row = d["matrix"][1]
 shown, tip = M.matrix_cell_view(d, row, 0, "OFF")
 assert_eq(shown, "OFF_UNK", "unmapped shown")
-assert "映射不可读" in tip and "出厂" not in tip and "可回收" not in tip, f"unmapped tip: {tip}"
-assert_eq(M.CELL_TEXT["OFF_UNK"], "OFF·未判", "OFF_UNK text")
+assert "映射不可读" in tip and "不可开核" in tip and "出厂" not in tip, f"unmapped tip: {tip}"
+assert_eq(M.CELL_TEXT["OFF_UNK"], "OFF·不可开核", "OFF_UNK text")
 
 # 非 Turing 的 DEF 仍为 DEF；Turing 的 [REC]/[DEF] 不受影响
 shown, tip = M.matrix_cell_view(d, row, 1, "DEF")

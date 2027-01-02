@@ -2,7 +2,7 @@
 
 > **GTX 16 / RTX 20 / RTX 30 / RTX 40 系显卡的免 U 盘核心检查 / 一键开核 / 开机自动解锁 / 一键还原图形界面**
 
-[![Release](https://img.shields.io/badge/release-v1.3.8-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.3.9-brightgreen)](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](#-运行前提)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
@@ -28,12 +28,12 @@
 
 [nv-uefi-unlocker](https://github.com/physicsdolphin/nv-uefi-unlocker) 是优秀的开源 UEFI 预驱动解锁工具，传统用法需要制作 U 盘、进固件引导加载器手动操作。本项目是它的 **Windows 图形界面封装**，并补上了完整的一键闭环：
 
-- **查核**：只读调用 `ssdiag` 读取熔丝 / 拓扑，按芯片真实布局画出 GPC × TPC 的 **ON / OFF / REC / DEF** 矩阵，直接告诉你「能不能开核」。OFF 分三态标注（v1.3.6）：Turing 的 `OFF·可回收`（琥珀色实线，开核会点亮）、RTX 30 / 40 的 `OFF·出厂`（暗琥珀色虚线，出厂屏蔽、本家族不回收 TPC）、映射不可读行的 `OFF·未判`（灰蓝虚线）。
+- **查核**：只读调用 `ssdiag` 读取熔丝 / 拓扑，按芯片真实布局画出 GPC × TPC 的 **ON / OFF / REC / DEF** 矩阵，直接告诉你「能不能开核」。OFF 分三态标注：Turing 健康 OFF 显示 `OFF·可开核`（琥珀色实线，开核会点亮）；RTX 30 / 40 的 `OFF·不可开核`（暗琥珀色虚线，出厂屏蔽、本家族不回收 TPC）；映射不可读行的 `OFF·不可开核`（灰蓝虚线）。
 - **免 U 盘一键开核**：不用 U 盘、不用进 BIOS 手动选启动项。点一下「开始开核 →」，程序自动压缩空闲分区建 `NVUEFI` 分区、生成并写入**全家族解锁载荷**（GTX 16 / RTX 20 / 30 / 40 通用）、修改驱动注册表、添加 `NVUEFI-Unlocker` 固件启动项（惰性项，不抢默认启动位）并注册开机自检任务。
 - **开机自动解锁**：以后每次开机，先由系统标记的一次性 `BootNext` 让固件进入解锁器，在版本画面 **5 秒倒计时**（按任意键可跳过）后自动执行解锁，然后自动进入 Windows。解锁器不再被置顶：即使某次链载失败，下一次启动也会直接进入 Windows，**不会无限重启**（v1.3.7）。
 - **一键还原 / 回退**：删除固件启动项与开机自检任务、恢复显卡驱动注册表、清理解锁器文件，可同时删除 `NVUEFI` 分区并把空间还给原分区。
 - **性能定位横幅**：按当前激活的 SM / CUDA 数在同架构参考卡中线性换算（Turing 每 SM 64 CUDA，Ampere / Ada 每 SM 128 CUDA），显示「目前显卡性能约等于 **RTX 3070 · 100% 状态**」，并给满血度、出厂收益对比与开核后的预计定位。
-- **可视化与可追溯**：核心矩阵、解锁判定、驱动模式（GSP / Legacy / 驱动默认）、金丝雀状态、ReBAR、RTD3、流水线校验、GPU 实时状态一目了然；支持**复制报告**和**导出完整诊断报告**（含原始 ssdiag 输出）。
+- **可视化与可追溯**：核心矩阵、解锁判定、驱动模式（GSP / Legacy / 驱动默认）、金丝雀状态、ReBAR、RTD3、流水线校验、GPU 实时状态一目了然；支持**复制报告**、**导出完整诊断报告**（含原始 ssdiag 输出）与**一键导出诊断包**（zip：报告 + 原始 `bcdedit` 输出 + 部署记录 + 磁盘卷 + `loader.log`）。
 - **界面友好**：PySide6 深色主题、自适应窗口、无滚动条（最大 12 行 GPC 矩阵也自动压缩行高适配 1080p）、应用图标、日志可折叠；只用替换目录里的 `nv-uefi-unlocker` 文件夹即可跟进上游更新。
 
 ## 🧩 各系列能解锁什么
@@ -52,15 +52,15 @@
 | 模块 | 说明 |
 | --- | --- |
 | 一键查核 | 启动后自动只读诊断（约 30~90 秒），不写任何寄存器；随时可「重新检查」 |
-| 核心矩阵 | 按芯片布局显示 3~12 个 GPC、每 GPC 4~6 TPC（AD103 为 6/6/6/4/6/6/6 混合宽度），逐格显示 ON / OFF·可回收 / OFF·出厂 / OFF·未判 / REC / DEF / 整组 GPC 关闭，以及每行激活数与附注图例 |
+| 核心矩阵 | 按芯片布局显示 3~12 个 GPC、每 GPC 4~6 TPC（AD103 为 6/6/6/4/6/6/6 混合宽度），逐格显示 ON / OFF·可开核 / OFF·不可开核 / REC / DEF / 整组 GPC 关闭，以及每行激活数与附注图例 |
 | 性能定位 | 顶部横幅：约等于哪张卡、百分比、满血度、开核收益；随当前激活核心数动态变化，按架构分别换算 |
 | 免 U 盘开核 | 自动建 512 MB FAT32 `NVUEFI` 分区 + `make-usbroot.ps1 -Family all` 生成全家族载荷 + 按家族改注册表 + 固件启动项 + 开机自检任务 |
 | 开机自动 | `NVUEFI-Unlocker` 作为惰性项留在 `fwbootmgr` 启动顺序末尾；每次进入 Windows 后由开机自检任务写入一次性 `BootNext`（`bootsequence`），5 秒倒计时解锁后链回 Windows Boot Manager；失败只影响一次启动 |
 | 重新部署 | 已满血 / 已解锁时可「重新部署（修复启动项）」，不改当前运行状态，重启后新部署生效 |
 | 一键还原 | 删除启动项与开机自检任务、清除一次性 `BootNext`、恢复注册表（按 `state.json` 备份的原值）、清理文件；可选删除分区并回收空间 |
-| 启动模式 | 窗口右上角小徽章直接显示本机启动模式：`UEFI` / `Legacy（传统）` / `UEFI（固件读取失败）` / `未知`；悬停看探测详情与处理建议，运行日志与诊断报告同步记录 |
-| 诊断报告 | 复制到剪贴板 / 导出到桌面 `NvUnlockTool_report_*.txt`（含原始输出，UTF-8 BOM） |
-| 打赏作者 | 窗口右下角低调的 `♡ 打赏作者` 文字链接，点开是作者微信收款码小弹窗（金额随意、完全自愿，不影响任何功能） |
+| 启动模式 | 窗口右上角小徽章直接显示本机启动模式：`UEFI` / `Legacy（传统）` / `UEFI（启动顺序不可读）` / `UEFI（固件读取失败）` / `未知`；悬停看探测详情与处理建议，运行日志与诊断报告同步记录 |
+| 诊断报告 | 复制到剪贴板 / 导出到桌面 `NvUnlockTool_report_*.txt`（含原始输出，UTF-8 BOM）；「导出诊断包」生成 `NvUnlockTool_diag_*.zip`（报告、原始 `bcdedit` 输出、`state.json`、计划任务、主板/BIOS、磁盘卷、NVUEFI 文件清单与 `loader.log`） |
+| 打赏作者 | 窗口右下角醒目的金色圆角按钮 `♥ 打赏作者`（悬停提亮），点开是作者微信收款码小弹窗（金额随意、完全自愿，不影响任何功能） |
 | 状态留存 | `C:\ProgramData\NvUnlockTool\state.json` 保存原注册表值与分区信息，重复部署不丢原值 |
 
 ## 💡 免 U 盘是怎么做到的
@@ -85,7 +85,7 @@
 ## 📥 下载安装（推荐直接用 Release 完整包）
 
 1. 打开 **[Releases · LLyukun/nv-uefi-unlocker-ui](https://github.com/LLyukun/nv-uefi-unlocker-ui/releases/latest)**。
-2. 下载 `NvUnlockTool-v1.3.8-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。
+2. 下载 `NvUnlockTool-v1.3.9-win64.zip`（约 64 MB，已包含编译好的 `NvUnlockTool.exe`、上游 `nv-uefi-unlocker` 全部文件及其 `inputs\` 离线输入，**开箱即用、无需 U 盘、部署无需联网**）。
 3. 解压后得到文件夹 `NvUnlockTool\`：
    ```text
    NvUnlockTool\
@@ -112,7 +112,7 @@
 6. **验证**：进系统后再次打开本工具，查看矩阵与结论徽章；每个 GPC 的 TPC 状态一目了然。
 7. **想回退**：点左下角「还原 / 回退」，按提示选择是否同时删除 `NVUEFI` 分区（会同时删除开机自检任务与一次性启动标记），重启后即恢复出厂状态。
 
-> 提示：点击「展开 ▾」可查看完整运行日志；「复制报告」/「导出报告」会把结论、矩阵、明细、校验、日志（导出还含原始 ssdiag 输出）整理成文本，便于排查问题或反馈 Issue。
+> 提示：点击「展开 ▾」可查看完整运行日志；「复制报告」/「导出报告」会把结论、矩阵、明细、校验、日志（导出还含原始 ssdiag 输出）整理成文本；「导出诊断包」会额外打包原始 `bcdedit {fwbootmgr}` 输出、部署记录、磁盘卷与 `loader.log`，排查时直接把生成的 zip 发给作者即可。
 
 ## 🖥 运行前提
 
@@ -204,7 +204,7 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 <summary><b>9. 部署记录存在哪？会收集我的数据吗？</b></summary>
 
 - 所有数据都在本机：`C:\ProgramData\NvUnlockTool\state.json`（原注册表值、分区信息、家族参数）。
-- 本工具**不联网、不上传任何数据**；只有你主动点击「复制报告」或「导出报告」时才会生成本地文本。
+- 本工具**不联网、不上传任何数据**；只有你主动点击「复制报告」「导出报告」或「导出诊断包」时才会在本地生成文本 / zip（诊断包含显卡与主板型号、Windows 版本、磁盘卷与启动配置输出，不含密码，仅在你发给作者时才离开本机）。
 </details>
 
 <details>
@@ -224,26 +224,27 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 - `loader.log` 早于部署时间，说明部署后的那次重启并没有运行解锁器（按第一条处理）。
 - **v1.3.7 起还会判断 `loader.log` 是不是本次开机写的**：之前那次开机跑过解锁器、本次开机没跑（例如重启太快，开机约 15 秒后才执行的自检任务还没重新写好下一次 `BootNext`）会单独提示；刚部署还没重启时会提示「已部署，尚未重启」。
 - **固件不执行一次性 `BootNext`**：启动项与自检任务都正常、但部署后解锁器从未运行 → 提示一键改用**兼容模式**（把 `NVUEFI-Unlocker` 放回启动顺序第 1 位，每次开机先运行解锁器再进入 Windows；状态栏标注「兼容模式（一次性 BootNext 未生效，置顶启动）」）。点「开始开核 →」/「重新部署（修复启动项）」时自动切换并保持兼容模式，不会切回不生效的 `BootNext`。
+- **固件启动顺序读取失败（v1.3.9）**：`bcdedit /enum {fwbootmgr}` 返回成功但读不到 `displayorder` → 结论卡片直接写「固件启动顺序读取失败（未解析到 displayorder）」，指向第三方引导接管（rEFInd / OpenCore / Clover / GRUB）、主板锁定启动顺序（Boot Order Lock）、Fast Boot、BIOS 重置或固件变量异常，并提示点「导出诊断包」；不再一律归咎于 Secure Boot。部署前也会直接中止并给出上述排查步骤。
 - **只解锁了 SS / Quadro、TPC 没点亮**：`VERDICT=UNLOCKED` 但健康 TPC 仍关闭时，结论卡片会写「部分生效」，说明 `tpc_unlock` 阶段没在这张卡上生效，可重新部署重写载荷并把 `loader.log` 发给作者。
 
 > RTX 2050 Laptop（GA107）等机型实测：首次重启若未出现解锁器画面会显示未开核，重启出现 5 秒倒计时画面后即 `UNLOCKED`（8/10 TPC = 16/20 SM）。
 </details>
 
 <details>
-<summary><b>12. 已开核（UNLOCKED）但矩阵里还有 OFF 格，是不是没开全？（v1.3.6 起区分标注）</b></summary>
+<summary><b>12. 已开核（UNLOCKED）但矩阵里还有 OFF 格，是不是没开全？（v1.3.9 起统一为 可开核 / 不可开核）</b></summary>
 
-不是。矩阵的 ON / OFF 读的是硬件熔丝层「这个 TPC 物理上是否使能」，`UNLOCKED` 判定的是 SS / Quadro 特性覆盖（FEAT 覆盖）是否生效，两者不是同一层。v1.3.6 起 OFF 分三态：
+不是。矩阵的 ON / OFF 读的是硬件熔丝层「这个 TPC 物理上是否使能」，`UNLOCKED` 判定的是 SS / Quadro 特性覆盖（FEAT 覆盖）是否生效，两者不是同一层。OFF 分三态，文案在 v1.3.9 起统一为「可开核 / 不可开核」：
 
 | 显示 | 样式 | 适用 | 含义 |
 | --- | --- | --- | --- |
-| `OFF·可回收` | 琥珀色实线 | GTX 16 / RTX 20（Turing） | 被熔丝关闭但健康可回收，开核由 `tpc_unlock = all-off` 点亮（整组 GPC 行另加 `gpc_unlock = all-off`） |
-| `OFF·出厂` | 暗琥珀色虚线 | RTX 30 / 40（Ampere / Ada，含 RTX 2050 等 GA107） | 出厂熔丝屏蔽，默认固件路线不回收 TPC，核心数保持出厂规格 |
-| `OFF·未判` | 灰蓝虚线 | DEF/CP 映射不可读的行 | 无法判定是否健康，不计入可回收 |
+| `OFF·可开核` | 琥珀色实线 | GTX 16 / RTX 20（Turing） | 被熔丝关闭但健康，开核由 `tpc_unlock = all-off` 点亮（整组 GPC 行另加 `gpc_unlock = all-off`） |
+| `OFF·不可开核` | 暗琥珀色虚线 | RTX 30 / 40（Ampere / Ada，含 RTX 2050 等 GA107） | 出厂熔丝屏蔽，默认固件路线不回收 TPC，核心数保持出厂规格 |
+| `OFF·不可开核` | 灰蓝虚线 | DEF/CP 映射不可读的行 | 无法判定是否健康，同样归为不可开核 |
 
-- 例：GTX 1660 SUPER（TU116）满 die 24 SM 中屏蔽 1 个 TPC（GPC2.TPC0）→ 11/12 TPC = 22/24 SM，标注 `OFF·可回收`，开核后 12/12 = 24 SM（约 +9%）；
-- 例：RTX 2050 Laptop（GA107）满 die 20 SM 中屏蔽 2 个 TPC（GPC0.TPC0、GPC1.TPC0）→ 8/10 TPC = 16/20 SM = 2048 CUDA，标注 `OFF·出厂`，开核后 `UNLOCKED`（横幅「满血度 80%」为 16/20，「100% 状态」是相对同为 2048 CUDA 的 RTX 3050 Laptop 的性能定位）。
+- 例：GTX 1660 SUPER（TU116）满 die 24 SM 中屏蔽 1 个 TPC（GPC2.TPC0）→ 11/12 TPC = 22/24 SM，标注 `OFF·可开核`，开核后 12/12 = 24 SM（约 +9%）；
+- 例：RTX 2050 Laptop（GA107）满 die 20 SM 中屏蔽 2 个 TPC（GPC0.TPC0、GPC1.TPC0）→ 8/10 TPC = 16/20 SM = 2048 CUDA，标注 `OFF·不可开核`，开核后 `UNLOCKED`（横幅「满血度 80%」为 16/20，「100% 状态」是相对同为 2048 CUDA 的 RTX 3050 Laptop 的性能定位）。
 
-矩阵右上角附注会按状态显示「OFF·可回收＝开核后点亮」或「OFF·出厂＝出厂屏蔽，不回收 TPC」；鼠标悬停可看具体原因。
+矩阵右上角附注会按状态显示「OFF·可开核＝开核后点亮」或「OFF·不可开核＝出厂屏蔽 / 映射不可读」；鼠标悬停可看具体原因（被熔丝关闭 · 可开核 / 出厂熔丝屏蔽 · 不可开核 / 整组 GPC 关闭 / DEF/CP 映射不可读 · 不可开核）。
 </details>
 
 <details>
@@ -280,7 +281,8 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 - **本次开机解锁器没有运行**（`loader.log` 不存在或仍是上一次开机的记录）：
   - 本机固件不执行一次性 `BootNext`（启动项、自检任务都正常但解锁器从未运行）→ 点「开始开核 →」或「重新部署（修复启动项）」，程序自动改用**兼容模式**（`NVUEFI-Unlocker` 置顶，每次开机先运行解锁器再进入 Windows），重启即生效；
   - 只是重启太快（自检任务在开机约 15 秒后才写好下一次 `BootNext`）→ 进入桌面等 15 秒以上再重启一次；
-  - 自检任务缺失/被禁用、启动项被固件清理或掉出启动顺序、Secure Boot 仍开启 → 按提示重新部署或关闭安全启动。
+  - 自检任务缺失/被禁用、启动项被固件清理或掉出启动顺序、Secure Boot 仍开启 → 按提示重新部署或关闭安全启动；
+  - **固件启动顺序读取失败**（`{fwbootmgr}` 读不到 `displayorder`，v1.3.9）→ 指向第三方引导接管 / 主板锁定启动顺序 / Fast Boot / BIOS 重置 / 固件变量异常；部署前直接中止并给出排查步骤（不再静默降级并假报成功），兼容模式置顶后还会回读校验是否真的排在第 1 位；并提示点「导出诊断包」把 zip 发给作者。
 - **解锁器运行了但进 Windows 后状态掉了**（`loader.log` 为本次开机写入且 `unlock=true`）→ 用「关机再开机」冷启动，不要睡眠。
 - **已部署但还没重启** → 提示「已部署，尚未重启」。
 - **SS / Quadro 已解锁（`VERDICT=UNLOCKED`）但 TPC 没点亮**（Turing）→ 结论卡片写明「部分生效」，可重新部署重写载荷后再试，并把 `NVUEFI` 分区的 `loader.log` 发给作者。
@@ -294,6 +296,12 @@ v1.3.0 起支持全部四个系列。差异在于：**GTX 16 / RTX 20（Turing�
 **v1.3.8 起的处理**：系统工具一律改用绝对路径调用（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`、`System32\bcdedit.exe`、`shutdown.exe`、`schtasks.exe`，脚本内 `diskpart.exe` 同理），不再依赖 PATH；仍找不到时会给出中文说明（「无法启动 PowerShell（…）」/「无法运行 bcdedit.exe（…）」）和处理步骤，不再是裸的 `WinError 2`。
 
 **你可以做的**：① 在安全软件（电脑管家 / 360 / 火绒等）里放行本程序及其子进程；② 确认 `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` 存在（被隔离就恢复）；③ 重启电脑后再试；仍失败请把完整报错发给作者。
+</details>
+
+<details>
+<summary><b>17. 怎么一次把排查资料发给作者？（v1.3.9 起「导出诊断包」）</b></summary>
+
+点运行日志右上角的「导出诊断包」，选择保存位置（默认桌面 `NvUnlockTool_diag_日期_时间.zip`），把整个 zip 原样发给作者即可。包内：`00_README.txt`、`01_report.txt`（完整诊断报告）、`02_bcdedit_fwbootmgr.txt`（固件启动顺序 + BootNext 原始输出）、`03_bcdedit_firmware.txt`、`04_bcdedit_bootmgr.txt`、`05_state.json`、`06_rearm_bootnext.cmd`、`07_schtasks.txt`、`08_hardware.txt`（主板 / BIOS / 系统 / PEFirmwareType）、`09_disks.txt`、`10_nvuefi_listing.txt`、`11_loader.log`。单项采集失败不影响整包（失败原因写在对应文件里）；包内不含密码。
 </details>
 
 ## 🛠 从源码运行与构建
@@ -337,6 +345,7 @@ python -m venv .venv
 python tests\test_families.py   # 多家族解析 / 结论 / 性能定位 / OFF 三态标注 / 部署参数测试（自带合成样例，无需显卡）
 python tests\test_diag.py       # 开机解锁诊断（loader.log 解析、固件启动顺序、提示文案测试，无需显卡）
 python tests\test_parse.py      # 用本机真实 ssdiag 输出（ssdiag_elevated.txt）回归，文件不存在时自动跳过
+python tests\test_diag_bundle.py # 排查增强：置顶回读校验 / 固件顺序不可读提示 / 诊断包 zip / 界面导出方法
 ```
 
 ### 打包 exe
@@ -371,7 +380,8 @@ nv-uefi-unlocker-ui/
 │  ├─ test_bootnext.py       # 一次性触发测试（BootNext 脚本 / {fwbootmgr} 解析 / 自检任务 / 旧部署判定）
 │  ├─ test_reboot_still_can.py # 重启后仍可开核：本次开机判定 / 兼容模式回退 / 部分生效提示
 │  ├─ test_partition.py      # 建立 NVUEFI 临时启动分区：尺寸阶梯 / 卷复用 / 失败归类 / 部署报错
-│  ├─ test_uefi.py           # 固件启动环境探测（UEFI/Legacy/读取失败/未知）与启动模式徽章测试
+│  ├─ test_uefi.py           # 固件启动环境探测（UEFI/启动顺序不可读/Legacy/读取失败/未知）与启动模式徽章测试
+│  ├─ test_diag_bundle.py    # 排查增强（置顶回读校验 / 提示文案 / 导出诊断包 zip / 界面导出方法）
 │  ├─ preview_families.py / preview_donate.py  # 离屏界面预览（多家族场景 / 打赏弹窗，输出到 tests/）
 │  └─ test_parse.py          # 真实 ssdiag 输出回归（缺少样例文件时跳过）
 ├─ LICENSE                   # GPL-2.0
@@ -382,6 +392,15 @@ nv-uefi-unlocker-ui/
 
 ## 🗂 版本记录
 
+- **v1.3.9**
+  - **固件启动顺序校验（不再假成功）**：`firmware_probe` 不再只看输出里出现 `{fwbootmgr}` 字样，必须真正解析出非空 `displayorder` 才放行部署；读不到时分类为 `uefi-no-order`，部署前直接中止并说明原因与排查步骤（第三方引导接管 / 主板锁定启动顺序 / Fast Boot / BIOS 重置 / 安全软件拦截），不再静默降级成兼容模式后报告“部署完成”。
+  - **兼容模式（置顶）回读校验**：`/addfirst` 后回读 `{fwbootmgr}`（`verify_legacy_head`），必须确认 `NVUEFI-Unlocker` 真在第 1 位；读不到、找不到或被其它启动项顶到后面都中止部署并给出处理步骤；一次性触发路径回读失败也会在日志明确告警。
+  - **保留 `bcdedit` 原始输出**：`fw_boot_order` 读取失败时把原始输出带进错误信息与 `raw` 字段（日志 / 报告 / 诊断包均可查）。
+  - **结论卡片与日志不再一律归咎 Secure Boot**：固件启动顺序读不出来时明确提示“固件启动顺序读取失败（未解析到 displayorder）”，状态栏同步告警并提示导出诊断包；仅当启动项确认排在第 1 位时才提示检查 Secure Boot。
+  - **新增「导出诊断包」**：一键生成 `NvUnlockTool_diag_*.zip`，含完整报告、原始 `bcdedit` 输出（`{fwbootmgr}` / `firmware` / `{bootmgr}`）、`state.json`、`rearm_bootnext.cmd`、开机自检任务状态、主板/BIOS/系统/`PEFirmwareType`、磁盘与分区卷、NVUEFI 文件清单与 `loader.log`；单项采集失败不影响整包生成。
+  - **核心矩阵 OFF 文案统一**：Turing 健康 OFF 由 `OFF·可回收` 改为 `OFF·可开核`；出厂屏蔽与映射不可读的 OFF 统一显示 `OFF·不可开核`（悬停说明仍区分具体原因）；文本报告中的矩阵也按家族正确映射 OFF 子状态。
+  - **打赏入口更醒目**：右下角「打赏作者」由灰色小字链接改为金色渐变圆角按钮（实心 `♥`、粗体、悬停提亮），更容易被发现；打赏弹窗不变。
+  - 新增 `tests/test_diag_bundle.py`（回读校验、提示文案、诊断包内容与界面导出方法）、`tests/test_uefi.py` 增补 `uefi-no-order` 与原始输出保留用例；FAQ 11/12/15 与新增 FAQ 17 同步更新。
 - **v1.3.8**
   - **修复「复制解锁器文件到 X: 时 `No space left on device`（Errno 28）」**：① 复用旧分区不再误认带盘符的 ESP（EFI 系统分区）或其它 UEFI 启动盘——必须带本工具标记（`tx.ini` / `nvuu-stick.json`）且不是 ESP（GPT 类型 / `Type=System`）；新建卷也验证卷标为 `NVUEFI` 才写入；② 复用后在复制新载荷前自动清理本工具旧载荷（`EFI` 目录、`*.bin`、`tx.ini` 等，不动其它文件；第 2/3 步失败不会提前清空旧部署）；③ 旧 `NVUEFI` 卷 `< 192 MB` 时自动删除并新建 512 MB 分区替换；④ 复制前按载荷实际大小预检剩余空间，不足/写满时给出中文处理步骤（含「磁盘管理 → 删除卷 → 重新部署」），不再是裸 `Errno 28`。
   - **修复「开核时弹窗报 `[WinError 2] 系统找不到指定的文件`」**：`powershell.exe` / `bcdedit.exe` / `shutdown.exe` / `schtasks.exe` / `diskpart.exe` 一律改用系统绝对路径（`%SystemRoot%\System32\…`），不依赖 PATH；找不到时转为中文提示（「无法启动 PowerShell…」「无法运行 bcdedit.exe…」），`DeployWorker` 兜底把 `FileNotFoundError` 也转成可读说明；`copytree` 解锁器工作目录失败、工作目录不存在、`set_bootnext` 异常均有中文提示/兼容回退。

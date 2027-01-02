@@ -60,6 +60,31 @@ try:
     assert "拒绝访问" in msg, msg
     assert "读取失败" in M.firmware_probe_text(p), M.firmware_probe_text(p)
 
+    # 3b) {fwbootmgr} 可读但没有 displayorder：不再当作 ok（uefi-no-order）
+    M.reg_get = lambda sub, name: 2
+    M.bcd = lambda args, timeout=60: (0, "固件启动管理器\r\n----------------\r\n标识符 {fwbootmgr}\r\n")
+    p = M.firmware_probe()
+    assert p["ok"] is False and p["kind"] == "uefi-no-order", p
+    assert p["order_count"] == 0 and "{fwbootmgr}" in p["bcd_raw"], p
+    assert "未解析到 displayorder" in p["bcd_error"], p
+    assert M.fw_has_bootmgr() is False
+    t = M.firmware_probe_text(p)
+    assert "读不到启动顺序" in t and "UEFI" in t, t
+    msg = M.uefi_requirement_message(p)
+    for need in ("以 UEFI 模式启动", "displayorder", "第三方引导", "rEFInd", "Boot Order Lock",
+                 "bcdedit /enum {fwbootmgr}", "导出诊断包"):
+        assert need in msg, (need, msg)
+    assert "mbr2gpt" not in msg and "Legacy" not in msg, msg
+    # 3c) 旧判断（只看到 {fwbootmgr} 就放行）必须已经失效
+    old_ok = ("{fwbootmgr}" in "固件启动管理器 标识符 {fwbootmgr}")
+    assert old_ok and p["ok"] is False
+
+    # 3d) fw_boot_order 读取失败时保留原始 bcdedit 输出（现场排查用）
+    M.bcd = lambda args, timeout=60: (0, "固件启动管理器\r\n标识符 {fwbootmgr}\r\n")
+    fo = M.fw_boot_order()
+    assert fo["ok"] is False and "未解析到 displayorder" in fo["error"], fo
+    assert "固件启动管理器" in fo["error"] and "固件启动管理器" in fo["raw"], fo
+
     # 4) 注册表读不到 + bcdedit 失败：未知，给两边排查路径
     M.reg_get = lambda sub, name: None
     M.bcd = lambda args, timeout=60: (1, "不是有效的命令。\n")
@@ -86,6 +111,7 @@ finally:
 for kind, pe, need in (
     ("uefi", 2, "启动模式：UEFI"),
     ("legacy", 1, "Legacy（传统）"),
+    ("uefi-no-order", 2, "UEFI（启动顺序不可读）"),
     ("uefi-bcd-error", 2, "UEFI（固件读取失败）"),
     ("unknown", None, "启动模式：未知"),
 ):
@@ -101,6 +127,7 @@ for kind, pe, need in (
 assert "UEFI" in M.boot_mode_badge({})[0] or "未知" in M.boot_mode_badge({})[0]
 assert "mbr2gpt" in M.boot_mode_tip({"kind": "legacy"})
 assert "bcdedit" in M.boot_mode_tip({"kind": "uefi-bcd-error"})
+assert "启动顺序" in M.boot_mode_tip({"kind": "uefi-no-order"}) and "导出诊断包" in M.boot_mode_tip({"kind": "uefi-no-order"})
 assert "msinfo32" in M.boot_mode_tip({"kind": "unknown"})
 
 # 7) 打赏二维码资源随程序分发
